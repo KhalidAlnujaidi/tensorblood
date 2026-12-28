@@ -1,0 +1,29 @@
+{
+  "shape": {
+    "B": 2,
+    "H": 2,
+    "DH": 8,
+    "S": 8
+  },
+  "grad_count": 1344,
+  "pure_vs_cblas": {
+    "max_abs": 9.999999994736442e-10,
+    "max_rel": 2.3646863e-05,
+    "l2_rel": 3.872629430803062e-08
+  },
+  "pure_vs_pytorch": {
+    "max_abs": 2.1000000002824315e-09,
+    "max_rel": 2.2737368e-05,
+    "l2_rel": 9.216598591022767e-08
+  },
+  "cblas_vs_pytorch": {
+    "max_abs": 2.1000000002824315e-09,
+    "max_rel": 1.8189894e-05,
+    "l2_rel": 9.280228555487834e-08
+  },
+  "lines": {
+    "pure": "ATTN_PARITY loss=0.087580435 back_loss=0.087580435 eval_loss=0.087580435 qkv_gw_l2=0.027179195 o_gw_l2=0.040043693 dx_l2=0.0038431187",
+    "cblas": "ATTN_PARITY loss=0.087580435 back_loss=0.087580435 eval_loss=0.087580435 qkv_gw_l2=0.027179195 o_gw_l2=0.040043693 dx_l2=0.0038431184",
+    "pytorch": "ATTN_PARITY loss=0.08758041 back_loss=0.08758041 eval_loss=0.08758041 qkv_gw_l2=0.02717919 o_gw_l2=0.04004370 dx_l2=0.00384312"
+  }
+}

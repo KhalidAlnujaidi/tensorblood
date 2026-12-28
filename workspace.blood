@@ -1,0 +1,5 @@
+/// `tensorblood`: CPU-only deep learning benchmark workspace in Blood.
+/// Members: portable BLAS + opt-in CBLAS service, VAE benchmark suite, MHA benchmark suite.
+Workspace {
+    members: ["pkg/blas", "pkg/blas/cblas", "bench/vae", "bench/attn"]
+}

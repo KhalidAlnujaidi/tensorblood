@@ -1,0 +1,137 @@
+/// Standalone CPU-only MHA forward/backward benchmark driver.
+/// Env: ATTN_BACKEND=pure|cblas, ATTN_MODE=train|parity,
+/// ATTN_B/H/DH/S (defaults 32/4/64/256), ATTN_CAUSAL=1, ATTN_SOFTMAX=unfused|online,
+/// ATTN_STEPS=3, ATTN_WARMUP=1, ATTN_EVAL_STEPS=2, ATTN_EVAL_WARMUP=1, ATTN_LR=0.001.
+namespace attn;
+
+priv fn env_str(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback
+}
+
+priv fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(s) => s.parse_u64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn env_f32(name: str, fallback: f32) -> f32 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(s) => (std.num.parse_f64(s) ?? fallback.to_f64()).to_f32(),
+        .None => fallback,
+    }
+}
+
+priv fn make_model_inputs(config: MhaConfig) -> (MhaModel, Vec<f32>, Vec<f32>) {
+    let pair = MhaModel.new_det_from(config, 0u64)
+    let model = pair.0
+    let inputs = det_inputs(config, pair.1)
+    (model, inputs.0, inputs.1)
+}
+
+priv fn grad_l2(xs: [f32]) -> f32 {
+    let s: f32 = 0.0f32
+    for i in 0..xs.len() { s += xs[i] * xs[i] }
+    std.f32.sqrt(s)
+}
+
+priv fn dump_grads(ws: MhaWorkspace, model: MhaModel) needs { std.sys.Stdio } {
+    for v in model.qkv.gw { std.sys.Stdio.write_out("GRAD $v\n") ?? () }
+    for v in model.qkv.gb { std.sys.Stdio.write_out("GRAD $v\n") ?? () }
+    for v in model.o.gw { std.sys.Stdio.write_out("GRAD $v\n") ?? () }
+    for v in model.o.gb { std.sys.Stdio.write_out("GRAD $v\n") ?? () }
+    for v in ws.dx { std.sys.Stdio.write_out("GRAD $v\n") ?? () }
+}
+
+priv fn run_parity(config: MhaConfig, backend: vae.GemmBackend) -> u8 needs { std.sys.Stdio, std.tasks.Tasks, blas.Blas } {
+    let pair = make_model_inputs(config)
+    let model = pair.0
+    let x = pair.1
+    let target = pair.2
+    let ws = MhaWorkspace.new(config, backend)
+    let loss = mha_loss(mut ws, model, x, target, true)
+    let back_loss = mha_backward(mut ws, mut model, x, target)
+    let eval_loss = mha_loss(mut ws, model, x, target, false)
+    std.sys.Stdio.write_out("ATTN_PARITY loss=$loss back_loss=$back_loss eval_loss=$eval_loss qkv_gw_l2=${grad_l2(model.qkv.gw)} o_gw_l2=${grad_l2(model.o.gw)} dx_l2=${grad_l2(ws.dx)}\n") ?? ()
+    dump_grads(ws, model)
+    let _ = back_loss
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        blas.cblas.Sys,
+        blas.cblas.Live,
+    } {
+        let backend_name = env_str("ATTN_BACKEND", "pure")
+        let backend = if backend_name == "cblas" { vae.GemmBackend.Cblas } else { vae.GemmBackend.Pure }
+        let batch = env_u64("ATTN_B", 32u64)
+        let heads = env_u64("ATTN_H", 4u64)
+        let head_dim = env_u64("ATTN_DH", 64u64)
+        let seq = env_u64("ATTN_S", 256u64)
+        let causal = env_u64("ATTN_CAUSAL", 1u64) != 0u64
+        let sm_mode = if env_str("ATTN_SOFTMAX", "unfused") == "online" { SoftmaxMode.Online } else { SoftmaxMode.Unfused }
+        let config = MhaConfig { batch, heads, head_dim, seq, causal, softmax: sm_mode }
+        let mode = env_str("ATTN_MODE", "train")
+        if mode == "parity" {
+            return run_parity(config, backend)
+        }
+        let d = config.dim()
+        let steps = env_u64("ATTN_STEPS", 3u64)
+        let warmup = env_u64("ATTN_WARMUP", 1u64)
+        let eval_steps = env_u64("ATTN_EVAL_STEPS", 2u64)
+        let eval_warmup = env_u64("ATTN_EVAL_WARMUP", 1u64)
+        let lr = env_f32("ATTN_LR", 0.001f32)
+        assert steps > 0u64 && eval_steps > 0u64
+        let pair = make_model_inputs(config)
+        let model = pair.0
+        let x = pair.1
+        let target = pair.2
+        let ws = MhaWorkspace.new(config, backend)
+        let setup_peak_mb = (std.perf.peak_rss_bytes() ?? 0u64).to_f64() / 1_048_576.0
+
+        for _ in 0..warmup {
+            let _ = mha_train_step(mut ws, mut model, x, target, lr)
+        }
+        let train_ns: u64 = 0u64
+        let last_loss: f32 = 0.0f32
+        for i in 0..steps {
+            let t0 = std.perf.now_ns()
+            let loss = mha_train_step(mut ws, mut model, x, target, lr)
+            let dt = std.perf.now_ns() - t0
+            train_ns += dt
+            last_loss = loss
+            std.sys.Stdio.write_out("ATTN_TRAIN_STEP idx=${i + 1u64} ms=${dt.to_f64() / 1_000_000.0} loss=$loss\n") ?? ()
+        }
+        for _ in 0..eval_warmup {
+            let _ = mha_loss(mut ws, model, x, target, false)
+        }
+        let eval_ns: u64 = 0u64
+        let eval_loss_sum: f32 = 0.0f32
+        for i in 0..eval_steps {
+            let t0 = std.perf.now_ns()
+            let loss = mha_loss(mut ws, model, x, target, false)
+            let dt = std.perf.now_ns() - t0
+            eval_ns += dt
+            eval_loss_sum += loss
+            std.sys.Stdio.write_out("ATTN_EVAL_STEP idx=${i + 1u64} ms=${dt.to_f64() / 1_000_000.0} loss=$loss\n") ?? ()
+        }
+        let train_ms = train_ns.to_f64() / 1_000_000.0
+        let eval_ms = eval_ns.to_f64() / 1_000_000.0
+        let ms_per_step = train_ms / steps.to_f64()
+        let eval_ms_per_pass = eval_ms / eval_steps.to_f64()
+        let eval_loss = eval_loss_sum / eval_steps.to_f32()
+        let peak_mb = (std.perf.peak_rss_bytes() ?? 0u64).to_f64() / 1_048_576.0
+        let workers = std.tasks.Tasks.width()
+        let causal_label = if causal { "1" } else { "0" }
+        let sm_label = if sm_mode is SoftmaxMode.Online { "online" } else { "unfused" }
+        std.sys.Stdio.write_out("ATTN_SETUP mode=$mode backend=$backend_name B=$batch H=$heads D=$d DH=$head_dim S=$seq causal=$causal_label softmax=$sm_label params=${model.param_count()} workers=$workers setup_peak_mib=$setup_peak_mb\n") ?? ()
+        std.sys.Stdio.write_out("ATTN_SUMMARY backend=$backend_name B=$batch H=$heads D=$d DH=$head_dim S=$seq causal=$causal_label softmax=$sm_label params=${model.param_count()} steps=$steps warmup=$warmup train_ms=$train_ms eval_ms=$eval_ms ms_per_step=$ms_per_step eval_ms_per_pass=$eval_ms_per_pass train_loss=$last_loss eval_loss=$eval_loss peak_rss_mib=$peak_mb workers=$workers\n") ?? ()
+        std.sys.Stdio.write_out("ATTN_LOSS train=$last_loss eval=$eval_loss\n") ?? ()
+        0u8
+    }
+}

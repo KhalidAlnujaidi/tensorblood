@@ -1,0 +1,369 @@
+/// VAE configuration for Sheev13 constructor options and the Jackson-Kang MNIST tutorial.
+namespace vae;
+
+@derive(Copy, std.Eq)
+pub enum Arch {
+    Mlp
+    Cnn
+}
+
+@derive(Copy, std.Eq)
+pub enum PosteriorKind {
+    Diagonal
+    FullCovariance
+}
+
+@derive(Copy, std.Eq)
+pub enum LikelihoodKind {
+    Gaussian
+    Bernoulli
+}
+
+@derive(Copy, std.Eq)
+pub enum NoiseKind {
+    Homoscedastic
+    PixelwiseHeteroscedastic
+    ImagewiseHeteroscedastic
+}
+
+@derive(Copy, std.Eq)
+pub enum Activation {
+    Sigmoid
+    Identity
+}
+
+@derive(Copy, std.Eq)
+pub enum HiddenActivation {
+    Relu
+    LeakyRelu { negative_slope: f32 }
+}
+
+@derive(Copy, std.Eq)
+pub enum GemmBackend {
+    Pure
+    Cblas
+}
+
+@derive(Copy, std.Eq)
+pub enum ElboReduction {
+    Mean
+    Sum
+}
+
+pub const MAX_HIDDEN_DIMS: u64 = 8u64;
+pub const MAX_CNN_CHANS: u64 = 8u64;
+
+/// Configuration for [[vae.Model]]. Mirrors the PyTorch `VAE(...)` arguments; channel/hidden lists
+/// use fixed-capacity arrays to keep `Config` `Copy` (up to 8 entries each).
+pub struct Config {
+    pub image_h: u64,
+    pub image_w: u64,
+    pub channels: u64,
+    pub latent_dim: u64,
+    pub enc_arch: Arch,
+    pub dec_arch: Arch,
+    pub enc_mlp_hidden: [u64; 8],
+    pub enc_mlp_hidden_len: u64,
+    pub enc_cnn_chans: [u64; 8],
+    pub enc_cnn_chans_len: u64,
+    pub dec_mlp_hidden: [u64; 8],
+    pub dec_mlp_hidden_len: u64,
+    pub dec_cnn_chans: [u64; 8],
+    pub dec_cnn_chans_len: u64,
+    pub kernel_size: u64,
+    pub posterior: PosteriorKind,
+    pub likelihood: LikelihoodKind,
+    pub noise: NoiseKind,
+    pub noise_std: f32,
+    pub train_noise: bool,
+    pub prior_std: f32,
+    pub likelihood_activation: Activation,
+    pub hidden_activation: HiddenActivation,
+    pub elbo_reduction: ElboReduction,
+    pub diagonal_jitter: f32,
+    pub gemm_backend: GemmBackend,
+}
+
+priv fn copy_config(c: Config) -> Config {
+    Config {
+        image_h: c.image_h,
+        image_w: c.image_w,
+        channels: c.channels,
+        latent_dim: c.latent_dim,
+        enc_arch: c.enc_arch,
+        dec_arch: c.dec_arch,
+        enc_mlp_hidden: c.enc_mlp_hidden,
+        enc_mlp_hidden_len: c.enc_mlp_hidden_len,
+        enc_cnn_chans: c.enc_cnn_chans,
+        enc_cnn_chans_len: c.enc_cnn_chans_len,
+        dec_mlp_hidden: c.dec_mlp_hidden,
+        dec_mlp_hidden_len: c.dec_mlp_hidden_len,
+        dec_cnn_chans: c.dec_cnn_chans,
+        dec_cnn_chans_len: c.dec_cnn_chans_len,
+        kernel_size: c.kernel_size,
+        posterior: c.posterior,
+        likelihood: c.likelihood,
+        noise: c.noise,
+        noise_std: c.noise_std,
+        train_noise: c.train_noise,
+        prior_std: c.prior_std,
+        likelihood_activation: c.likelihood_activation,
+        hidden_activation: c.hidden_activation,
+        elbo_reduction: c.elbo_reduction,
+        diagonal_jitter: c.diagonal_jitter,
+        gemm_backend: c.gemm_backend,
+    }
+}
+
+/// Defaults of `VAE.__init__`: 28x28 single-channel, latent 16, CNN [32,64], kernel 4,
+/// diagonal Gaussian posterior, pixelwise-heteroscedastic Gaussian likelihood, sigmoid mean
+/// activation, prior std 1.0.
+pub fn Config.new(image_h: u64, image_w: u64, channels: u64, latent_dim: u64) -> Config {
+    let enc_mlp: [u64; 8] = [50u64, 50u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let enc_cnn: [u64; 8] = [32u64, 64u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let dec_mlp: [u64; 8] = [50u64, 50u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let dec_cnn: [u64; 8] = [32u64, 64u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    Config {
+        image_h,
+        image_w,
+        channels,
+        latent_dim,
+        enc_arch: Arch.Cnn,
+        dec_arch: Arch.Cnn,
+        enc_mlp_hidden: enc_mlp,
+        enc_mlp_hidden_len: 2u64,
+        enc_cnn_chans: enc_cnn,
+        enc_cnn_chans_len: 2u64,
+        dec_mlp_hidden: dec_mlp,
+        dec_mlp_hidden_len: 2u64,
+        dec_cnn_chans: dec_cnn,
+        dec_cnn_chans_len: 2u64,
+        kernel_size: 4u64,
+        posterior: PosteriorKind.Diagonal,
+        likelihood: LikelihoodKind.Gaussian,
+        noise: NoiseKind.PixelwiseHeteroscedastic,
+        noise_std: 0.1f32,
+        train_noise: false,
+        prior_std: 1.0f32,
+        likelihood_activation: Activation.Sigmoid,
+        hidden_activation: HiddenActivation.Relu,
+        elbo_reduction: ElboReduction.Mean,
+        diagonal_jitter: 1e-8f32,
+        gemm_backend: GemmBackend.Pure,
+    }
+}
+
+/// Exact architecture and optimization semantics of Jackson-Kang/Pytorch-VAE-tutorial's
+/// `01_Variational_AutoEncoder.ipynb`: 784-400-400-(mean, log_var), LeakyReLU(0.2), a
+/// 200-400-400-784 Bernoulli decoder, and summed BCE + KL loss.
+pub fn Config.mnist_tutorial() -> Config {
+    Config.new(28u64, 28u64, 1u64, 200u64)
+        .with_enc_arch(Arch.Mlp)
+        .with_dec_arch(Arch.Mlp)
+        .with_enc_mlp_hidden([400u64, 400u64])
+        .with_dec_mlp_hidden([400u64, 400u64])
+        .with_hidden_activation(HiddenActivation.LeakyRelu { negative_slope: 0.2f32 })
+        .with_likelihood(LikelihoodKind.Bernoulli)
+        .with_elbo_reduction(ElboReduction.Sum)
+        .with_diagonal_jitter(0.0f32)
+}
+
+/// Compact 32x32x3 CIFAR Conv-VAE: three-channel conv encoder/decoder, latent 8,
+/// Bernoulli reconstruction, and summed BCE + KL loss. Used for CIFAR-10 and CIFAR-100
+/// stress runs; labels are unsupervised and do not change the architecture.
+pub fn Config.cifar_cnn() -> Config {
+    Config.new(32u64, 32u64, 3u64, 8u64)
+        .with_enc_arch(Arch.Cnn)
+        .with_dec_arch(Arch.Cnn)
+        .with_enc_cnn_chans([3u64, 4u64, 8u64, 8u64, 16u64, 16u64])
+        .with_dec_cnn_chans([8u64, 8u64, 8u64, 16u64, 16u64, 3u64])
+        .with_kernel_size(4u64)
+        .with_posterior(PosteriorKind.Diagonal)
+        .with_likelihood(LikelihoodKind.Bernoulli)
+        .with_hidden_activation(HiddenActivation.Relu)
+        .with_elbo_reduction(ElboReduction.Sum)
+        .with_diagonal_jitter(0.0f32)
+}
+
+/// Tutorial MLP VAE with both hidden layers set to `hidden`; `hidden=400` reproduces
+/// `Config.mnist_tutorial()` exactly. Used for short-horizon parameter/cache scaling probes.
+pub fn Config.mnist_scaled(hidden: u64) -> Config {
+    Config.new(28u64, 28u64, 1u64, 200u64)
+        .with_enc_arch(Arch.Mlp)
+        .with_dec_arch(Arch.Mlp)
+        .with_enc_mlp_hidden([hidden, hidden])
+        .with_dec_mlp_hidden([hidden, hidden])
+        .with_hidden_activation(HiddenActivation.LeakyRelu { negative_slope: 0.2f32 })
+        .with_likelihood(LikelihoodKind.Bernoulli)
+        .with_elbo_reduction(ElboReduction.Sum)
+        .with_diagonal_jitter(0.0f32)
+}
+
+/// 64x64x3 synthetic spatial Conv-VAE for activation/feature-map memory stress. Same family as
+/// `Config.cifar_cnn()` with one extra stride-2 stage on each side and small channels.
+pub fn Config.res64_cnn() -> Config {
+    Config.new(64u64, 64u64, 3u64, 8u64)
+        .with_enc_arch(Arch.Cnn)
+        .with_dec_arch(Arch.Cnn)
+        .with_enc_cnn_chans([3u64, 4u64, 8u64, 8u64, 16u64, 16u64, 16u64])
+        .with_dec_cnn_chans([8u64, 8u64, 8u64, 16u64, 16u64, 16u64, 3u64])
+        .with_kernel_size(4u64)
+        .with_posterior(PosteriorKind.Diagonal)
+        .with_likelihood(LikelihoodKind.Bernoulli)
+        .with_hidden_activation(HiddenActivation.Relu)
+        .with_elbo_reduction(ElboReduction.Sum)
+        .with_diagonal_jitter(0.0f32)
+}
+
+/// The configuration used in the repository's `workspace.ipynb` MNIST cell.
+pub fn Config.mnist_notebook() -> Config {
+    Config.new(28u64, 28u64, 1u64, 32u64)
+        .with_enc_cnn_chans([1u64, 32u64, 32u64, 32u64])
+        .with_dec_cnn_chans([32u64, 32u64, 32u64, 1u64])
+        .with_kernel_size(5u64)
+        .with_posterior(PosteriorKind.FullCovariance)
+        .with_noise(NoiseKind.ImagewiseHeteroscedastic)
+        .with_train_noise(true)
+        .with_noise_std(0.1f32)
+        .with_likelihood_activation(Activation.Sigmoid)
+}
+
+pub fn Config.with_enc_arch(c: Config, a: Arch) -> Config {
+    let r: Config = copy_config(c)
+    r.enc_arch = a
+    r
+}
+
+pub fn Config.with_dec_arch(c: Config, a: Arch) -> Config {
+    let r: Config = copy_config(c)
+    r.dec_arch = a
+    r
+}
+
+pub fn Config.with_enc_mlp_hidden(c: Config, xs: [u64]) -> Config {
+    let r: Config = copy_config(c)
+    assert xs.len() <= MAX_HIDDEN_DIMS
+    for i in 0..MAX_HIDDEN_DIMS { r.enc_mlp_hidden[i] = 0u64 }
+    for i in 0..xs.len() { r.enc_mlp_hidden[i] = xs[i] }
+    r.enc_mlp_hidden_len = xs.len()
+    r
+}
+
+pub fn Config.with_dec_mlp_hidden(c: Config, xs: [u64]) -> Config {
+    let r: Config = copy_config(c)
+    assert xs.len() <= MAX_HIDDEN_DIMS
+    for i in 0..MAX_HIDDEN_DIMS { r.dec_mlp_hidden[i] = 0u64 }
+    for i in 0..xs.len() { r.dec_mlp_hidden[i] = xs[i] }
+    r.dec_mlp_hidden_len = xs.len()
+    r
+}
+
+pub fn Config.with_enc_cnn_chans(c: Config, xs: [u64]) -> Config {
+    let r: Config = copy_config(c)
+    assert xs.len() <= MAX_CNN_CHANS
+    for i in 0..MAX_CNN_CHANS { r.enc_cnn_chans[i] = 0u64 }
+    for i in 0..xs.len() { r.enc_cnn_chans[i] = xs[i] }
+    r.enc_cnn_chans_len = xs.len()
+    r
+}
+
+pub fn Config.with_dec_cnn_chans(c: Config, xs: [u64]) -> Config {
+    let r: Config = copy_config(c)
+    assert xs.len() <= MAX_CNN_CHANS
+    for i in 0..MAX_CNN_CHANS { r.dec_cnn_chans[i] = 0u64 }
+    for i in 0..xs.len() { r.dec_cnn_chans[i] = xs[i] }
+    r.dec_cnn_chans_len = xs.len()
+    r
+}
+
+pub fn Config.with_kernel_size(c: Config, k: u64) -> Config {
+    let r: Config = copy_config(c)
+    r.kernel_size = k
+    r
+}
+
+pub fn Config.with_posterior(c: Config, p: PosteriorKind) -> Config {
+    let r: Config = copy_config(c)
+    r.posterior = p
+    r
+}
+
+pub fn Config.with_likelihood(c: Config, l: LikelihoodKind) -> Config {
+    let r: Config = copy_config(c)
+    r.likelihood = l
+    r
+}
+
+pub fn Config.with_noise(c: Config, n: NoiseKind) -> Config {
+    let r: Config = copy_config(c)
+    r.noise = n
+    r
+}
+
+pub fn Config.with_train_noise(c: Config, t: bool) -> Config {
+    let r: Config = copy_config(c)
+    r.train_noise = t
+    r
+}
+
+pub fn Config.with_noise_std(c: Config, s: f32) -> Config {
+    let r: Config = copy_config(c)
+    r.noise_std = s
+    r
+}
+
+pub fn Config.with_prior_std(c: Config, s: f32) -> Config {
+    let r: Config = copy_config(c)
+    r.prior_std = s
+    r
+}
+
+pub fn Config.with_likelihood_activation(c: Config, a: Activation) -> Config {
+    let r: Config = copy_config(c)
+    r.likelihood_activation = a
+    r
+}
+
+pub fn Config.with_hidden_activation(c: Config, a: HiddenActivation) -> Config {
+    let r: Config = copy_config(c)
+    r.hidden_activation = a
+    r
+}
+
+pub fn Config.with_elbo_reduction(c: Config, reduction: ElboReduction) -> Config {
+    let r: Config = copy_config(c)
+    r.elbo_reduction = reduction
+    r
+}
+
+pub fn Config.with_diagonal_jitter(c: Config, jitter: f32) -> Config {
+    let r: Config = copy_config(c)
+    assert jitter >= 0.0f32
+    r.diagonal_jitter = jitter
+    r
+}
+
+pub fn Config.with_gemm_backend(c: Config, backend: GemmBackend) -> Config {
+    let r: Config = copy_config(c)
+    r.gemm_backend = backend
+    r
+}
+
+pub fn posterior_multiplier(config: Config) -> u64 {
+    match config.posterior {
+        PosteriorKind.Diagonal => 2u64,
+        PosteriorKind.FullCovariance => 1u64 + config.latent_dim,
+    }
+}
+
+pub fn likelihood_multiplier(config: Config) -> u64 {
+    match config.likelihood {
+        LikelihoodKind.Bernoulli => 1u64,
+        LikelihoodKind.Gaussian => match config.noise {
+            NoiseKind.Homoscedastic => 1u64,
+            NoiseKind.PixelwiseHeteroscedastic => 2u64,
+            NoiseKind.ImagewiseHeteroscedastic => 2u64,
+        },
+    }
+}
+

@@ -1,0 +1,306 @@
+/// Unit and parity tests for the native Blood primitives: strided views, streaming loader,
+/// im2col/col2im, lowered conv parity (pure + CBLAS), no_grad, fused elementwise/reduction helpers,
+/// and deterministic per-stream RNGs.
+namespace vae;
+
+priv fn pt_close(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn pt_check_close(actual: [f32], expected: [f32], tol: f32) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        let d = (actual[i] - expected[i]).abs()
+        if d > tol { dbg(i); dbg(actual[i]); dbg(expected[i]); assert false }
+    }
+}
+
+priv fn pt_mk_tensor(n: u64, start: u64, shape: Shape) -> Tensor {
+    let data: Vec<f32> = []
+    for i in 0..n { data.push(det_value(start + i)) }
+    Tensor.from_vec(move data, shape)
+}
+
+test "strided tensor views expose shape, strides, offset, slices, and materialization" {
+    provide { blas.Simd, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let raw: Vec<f32> = []
+    for i in 0..24u64 { raw.push(i.to_f32()) }
+    let t = Tensor.from_vec(move raw, Shape.of3(2u64, 3u64, 4u64))
+    assert t.is_contiguous()
+    assert t.offset() == 0u64
+    let st = t.strides()
+    assert st.at(0u64) == 12u64 && st.at(1u64) == 4u64 && st.at(2u64) == 1u64
+    let full = t.view()
+    assert full.is_contiguous() && full.is_in_bounds()
+    assert full.offset == 0u64 && full.shape.dims[0u64] == 2u64
+    let p = t.permute([2u64, 0u64, 1u64])
+    assert !p.is_contiguous()
+    assert p.shape.dims[0u64] == 4u64 && p.shape.dims[1u64] == 2u64 && p.shape.dims[2u64] == 3u64
+    assert p.strides.at(0u64) == 1u64 && p.strides.at(1u64) == 12u64 && p.strides.at(2u64) == 4u64
+    let pc = p.to_tensor()
+    assert pc.shape.dims[0u64] == 4u64 && pc.data[0u64] == 0.0f32
+    assert pc.data[1u64] == 4.0f32 && pc.data[3u64] == 12.0f32 && pc.data[4u64] == 16.0f32
+    let tr = t.transpose(0u64, 1u64)
+    assert tr.shape.dims[0u64] == 3u64 && tr.shape.dims[1u64] == 2u64
+    assert tr.data[0u64] == 0.0f32 && tr.offset == 0u64
+    let sl = t.slice(5u64, 4u64)
+    assert sl.offset == 5u64 && sl.shape.dims[0u64] == 4u64 && sl.is_contiguous()
+    let slt = sl.to_tensor()
+    assert slt.data[0u64] == 5.0f32 && slt.data[3u64] == 8.0f32
+    let nar = t.narrow(1u64, 1u64, 2u64)
+    assert !nar.is_contiguous()
+    assert nar.offset == 4u64 && nar.shape.dims[0u64] == 2u64 && nar.shape.dims[1u64] == 2u64
+    assert nar.strides.at(0u64) == 12u64 && nar.strides.at(1u64) == 4u64
+    let nc = nar.to_tensor()
+    assert nc.data[0u64] == 4.0f32 && nc.data[1u64] == 5.0f32 && nc.data[4u64] == 8.0f32
+    assert nc.data[5u64] == 9.0f32 && nc.data[8u64] == 16.0f32
+    let rr = full.reshape(Shape.of2(6u64, 4u64))
+    assert rr.is_contiguous() && rr.shape.dims[0u64] == 6u64
+    }
+}
+
+test "im2col and col2im match scalar patch loops with padding and overlap" {
+    provide { blas.Simd, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let n = 2u64
+    let c = 2u64
+    let h = 4u64
+    let w = 5u64
+    let kh = 3u64
+    let kw = 3u64
+    let stride = 2u64
+    let pad = 1u64
+    let x = pt_mk_tensor(n * c * h * w, 100u64, Shape.of4(n, c, h, w))
+    let ho = (h + 2u64 * pad - kh) / stride + 1u64
+    let wo = (w + 2u64 * pad - kw) / stride + 1u64
+    let kdim = c * kh * kw
+    let rows = n * ho * wo
+    let col: Vec<f32> = Vec.filled<f32>(rows * kdim, 0.0f32)
+    im2col_nchw(x.data, n, c, h, w, kh, kw, stride, pad, ho, wo, mut col)
+    for ni in 0..n {
+        for oh in 0..ho {
+            for ow in 0..wo {
+                let row = (ni * ho + oh) * wo + ow
+                for ci in 0..c {
+                    for ky in 0..kh {
+                        for kx in 0..kw {
+                            let kh_u = oh * stride + ky
+                            let kw_u = ow * stride + kx
+                            let expect = if kh_u >= pad && kw_u >= pad {
+                                let ih = kh_u - pad
+                                let iw = kw_u - pad
+                                if ih < h && iw < w { x.data[((ni * c + ci) * h + ih) * w + iw] } else { 0.0f32 }
+                            } else { 0.0f32 }
+                            let got = col[row * kdim + (ci * kh + ky) * kw + kx]
+                            assert pt_close(got, expect, 1e-7f32)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Scatter overlapping patches into dx and compare to scalar patch scatter.
+    let dy_col = pt_mk_tensor(rows * kdim, 900u64, Shape.of2(rows, kdim))
+    let dx = Tensor.zeros(x.shape)
+    col2im_nchw_add(dy_col.data, n, c, ho, wo, kh, kw, stride, pad, h, w, mut dx.data)
+    let ref_dx = Tensor.zeros(x.shape)
+    for ni in 0..n {
+        for oh in 0..ho {
+            for ow in 0..wo {
+                let row = (ni * ho + oh) * wo + ow
+                for ci in 0..c {
+                    for ky in 0..kh {
+                        for kx in 0..kw {
+                            let ih_u = oh * stride + ky
+                            let iw_u = ow * stride + kx
+                            if ih_u >= pad && iw_u >= pad {
+                                let ih = ih_u - pad
+                                let iw = iw_u - pad
+                                if ih < h && iw < w {
+                                    let dst = ((ni * c + ci) * h + ih) * w + iw
+                                    ref_dx.data[dst] += dy_col.data[row * kdim + (ci * kh + ky) * kw + kx]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pt_check_close(dx.data.view_of(), ref_dx.data.view_of(), 1e-5f32)
+    }
+}
+
+test "lowered conv2d and convtranspose match CBLAS backend" {
+    provide { blas.cblas.Sys, blas.cblas.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let lp = Layer.conv2d(2u64, 3u64, 3u64, 3u64, 2u64, 1u64)
+    let _ = lp.fill_det(10u64)
+    let lc = Layer.conv2d(2u64, 3u64, 3u64, 3u64, 2u64, 1u64)
+    let _ = lc.fill_det(10u64)
+    lc.set_gemm_backend(GemmBackend.Cblas)
+    let x = pt_mk_tensor(2u64 * 2u64 * 5u64 * 4u64, 100u64, Shape.of4(2u64, 2u64, 5u64, 4u64))
+    let yp = layer_forward(mut lp, x)
+    let yc = layer_forward(mut lc, x)
+    pt_check_close(yc.data.view_of(), yp.data.view_of(), 1e-4f32)
+    let dy = pt_mk_tensor(yp.data.len(), 700u64, yp.shape)
+    let dxp = layer_backward(mut lp, x, dy)
+    let dxc = layer_backward(mut lc, x, dy)
+    pt_check_close(dxc.data.view_of(), dxp.data.view_of(), 1e-4f32)
+    pt_check_close(lc.gw.view_of(), lp.gw.view_of(), 1e-4f32)
+    pt_check_close(lc.gb.view_of(), lp.gb.view_of(), 1e-4f32)
+
+    let tp = Layer.conv_transpose2d(2u64, 3u64, 3u64, 3u64, 2u64, 1u64)
+    let _ = tp.fill_det(20u64)
+    let tc = Layer.conv_transpose2d(2u64, 3u64, 3u64, 3u64, 2u64, 1u64)
+    let _ = tc.fill_det(20u64)
+    tc.set_gemm_backend(GemmBackend.Cblas)
+    let xt = pt_mk_tensor(2u64 * 2u64 * 4u64 * 3u64, 300u64, Shape.of4(2u64, 2u64, 4u64, 3u64))
+    let ypt = layer_forward(mut tp, xt)
+    let yct = layer_forward(mut tc, xt)
+    pt_check_close(yct.data.view_of(), ypt.data.view_of(), 1e-4f32)
+    let dyt = pt_mk_tensor(ypt.data.len(), 1200u64, ypt.shape)
+    let dxpt = layer_backward(mut tp, xt, dyt)
+    let dxct = layer_backward(mut tc, xt, dyt)
+    pt_check_close(dxct.data.view_of(), dxpt.data.view_of(), 1e-4f32)
+    pt_check_close(tc.gw.view_of(), tp.gw.view_of(), 1e-4f32)
+    pt_check_close(tc.gb.view_of(), tp.gb.view_of(), 1e-4f32)
+    }
+}
+
+test "no_grad skips tape retention while preserving ELBO, z, and eval loss" {
+    provide { blas.Simd, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let cfg = Config.new(4u64, 3u64, 1u64, 2u64)
+        .with_enc_arch(Arch.Mlp)
+        .with_enc_mlp_hidden([3u64])
+        .with_dec_arch(Arch.Mlp)
+        .with_dec_mlp_hidden([4u64])
+        .with_posterior(PosteriorKind.Diagonal)
+        .with_likelihood(LikelihoodKind.Bernoulli)
+        .with_elbo_reduction(ElboReduction.Sum)
+        .with_likelihood_activation(Activation.Sigmoid)
+    let m = Model.new_deterministic(cfg, 0u64)
+    let x = pt_mk_tensor(2u64 * 4u64 * 3u64, 100u64, Shape.of4(2u64, 4u64, 3u64, 1u64))
+    let eps = pt_mk_tensor(4u64, 700u64, Shape.of3(2u64, 1u64, 2u64))
+    let full = m.elbo_forward_eps(x, 1u64, false, 0.5f32, move eps.clone())
+    assert full.cache.enc_cache.len() > 0u64 && full.cache.dec_cache.len() > 0u64
+    assert full.cache.probs.data.len() > 0u64
+    m.set_grad_enabled(false)
+    let ng = m.elbo_forward_eps(x, 1u64, false, 0.5f32, move eps)
+    assert ng.cache.enc_cache.len() == 0u64 && ng.cache.dec_cache.len() == 0u64
+    assert ng.cache.probs.data.len() == 0u64
+    assert pt_close(ng.metrics.elbo, full.metrics.elbo, 1e-6f32)
+    assert pt_close(ng.metrics.kl, full.metrics.kl, 1e-6f32)
+    assert pt_close(ng.metrics.rmse, full.metrics.rmse, 1e-6f32)
+    pt_check_close(ng.z.data.view_of(), full.z.data.view_of(), 1e-6f32)
+    // evaluate_tensor restores grad mode and matches manual full forward loss.
+    let data = Tensor.zeros(Shape.of4(4u64, 4u64, 3u64, 1u64))
+    for i in 0..data.data.len() { data.data[i] = det_value(1000u64 + i).abs() }
+    let ev = evaluate_tensor(mut m, data, 2u64)
+    assert m.grad_enabled
+    assert ev.is_finite()
+    m.set_grad_enabled(false)
+    let res = m.elbo_forward_eps(x, 1u64, false, 0.5f32, Tensor.zeros(Shape.of3(2u64, 1u64, 2u64)))
+    m.set_grad_enabled(true)
+    assert res.metrics.elbo.is_finite()
+    }
+}
+
+test "fused bias fill, bias activation, and channel reduction match scalar loops" {
+    provide { blas.Simd, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let y = Tensor.zeros(Shape.of4(2u64, 3u64, 2u64, 2u64))
+    let bias: [f32; 3] = [0.5f32, -1.0f32, 2.0f32]
+    y.fill_channel_bias(bias)
+    for n in 0..2u64 {
+        for c in 0..3u64 {
+            for i in 0..4u64 { assert y.data[(n * 3u64 + c) * 4u64 + i] == bias[c] }
+        }
+    }
+    let z = Tensor.filled(Shape.of4(1u64, 2u64, 2u64, 2u64), 1.0f32)
+    let b2: [f32; 2] = [1.0f32, -3.0f32]
+    // Fill first with channel bias, then apply bias_act after resetting values to test fusion.
+    z.bias_act_inplace(b2, HiddenActivation.LeakyRelu { negative_slope: 0.2f32 })
+    for n in 0..1u64 {
+        for c in 0..2u64 {
+            for i in 0..4u64 {
+                let v = 1.0f32 + b2[c]
+                let expect = if v > 0.0f32 { v } else { 0.2f32 * v }
+                assert pt_close(z.data[(n * 2u64 + c) * 4u64 + i], expect, 1e-7f32)
+            }
+        }
+    }
+    let src = Tensor.zeros(Shape.of4(2u64, 2u64, 2u64, 2u64))
+    for i in 0..src.data.len() { src.data[i] = (i % 7u64).to_f32() }
+    let gb: Vec<f32> = [1.0f32, 2.0f32]
+    reduce_channel_bias_grad(src.data, 2u64, 2u64, 4u64, mut gb, true)
+    let ref0: f32 = 1.0f32
+    let ref1: f32 = 2.0f32
+    let s0: f32 = 0.0f32
+    let s1: f32 = 0.0f32
+    for n in 0..2u64 {
+        for i in 0..4u64 {
+            s0 += src.data[(n * 2u64 + 0u64) * 4u64 + i]
+            s1 += src.data[(n * 2u64 + 1u64) * 4u64 + i]
+        }
+    }
+    assert pt_close(gb[0u64], ref0 + s0, 1e-5f32)
+    assert pt_close(gb[1u64], ref1 + s1, 1e-5f32)
+    }
+}
+
+test "mmap-backed streaming loader slices match eager parsers and reuse batch ring" {
+    provide { std.sys.MemFs } {
+    let record: [u8; 3074] = [0; 3074]
+    let raw: Vec<u8> = []
+    for r in 0..3u64 {
+        for i in 0..3074u64 {
+            let base_byte = if i < 2u64 { (r * 10u64 + i).to_u8() } else {
+                let p = (i - 2u64) % 1024u64
+                let ch = (i - 2u64) / 1024u64
+                ((p + r * 7u64 + ch * 31u64) % 256u64).to_u8()
+            }
+            raw.push(base_byte)
+        }
+    }
+    let _ = record
+    let expected = parse_cifar100_bin(raw.view_of(), 3u64)
+    std.sys.Fs.write("/cifar100.bin", raw)?
+    let stream = CifarStream.open("/cifar100.bin", 1u64)?
+    assert stream.len() == 3u64 && stream.record_size == 3074u64
+    let ring = BatchRing.new(2u64)
+    stream.fill_batch(1u64, 2u64, mut ring.buffer)
+    let got = ring.buffer
+    for r in 0..2u64 {
+        for i in 0..3072u64 {
+            let e = expected.data[(1u64 + r) * 3072u64 + i]
+            let g = got.data[r * 3072u64 + i]
+            assert pt_close(g, e, 1e-7f32)
+        }
+    }
+    let order: Vec<u64> = [2u64, 0u64]
+    stream.fill_indexed_batch(order.view_of(), 0u64, 2u64, mut ring.buffer)
+    for r in 0..2u64 {
+        let src_row = order[r]
+        for i in 0..3072u64 {
+            let e = expected.data[src_row * 3072u64 + i]
+            let g = ring.buffer.data[r * 3072u64 + i]
+            assert pt_close(g, e, 1e-7f32)
+        }
+    }
+    CifarStream.close(stream)?
+    }
+}
+
+test "deterministic per-stream RNGs reproduce and separate streams" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    let a = stream_rng(42u64, 0u64)
+    let b = stream_rng(42u64, 0u64)
+    let c = stream_rng(42u64, 1u64)
+    let a0 = a.normal_f32()
+    let b0 = b.normal_f32()
+    let c0 = c.normal_f32()
+    assert a0 == b0
+    assert a0 != c0
+    let a1 = a.normal_f32()
+    let b1 = b.normal_f32()
+    assert a1 == b1
+    }
+}

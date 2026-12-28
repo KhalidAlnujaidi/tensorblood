@@ -1,0 +1,461 @@
+/// Runnable VAE demo: an offline synthetic `smoke` mode, a `startup` probe, and a real MNIST
+/// `train` mode (`VAE_MODE=train`, optional `VAE_CONFIG=mlp|cnn|notebook|tutorial`,
+/// `VAE_BACKEND=pure|cblas`, `VAE_LIKELIHOOD=gaussian|bernoulli`). `tutorial` runs the
+/// Jackson-Kang fully connected VAE with continuous MNIST inputs, summed BCE + KL, shuffled
+/// batches, and `EPOCHS=30`. Training uses Adam and the same ELBO semantics as the original
+/// repository; after training the program prints loss metrics, an ASCII reconstruction, and a
+/// prior-decoding sample.
+namespace vae;
+
+priv fn env_str(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback
+}
+
+priv fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(s) => s.parse_u64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn env_f32(name: str, fallback: f32) -> f32 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(s) => (std.num.parse_f64(s) ?? fallback.to_f64()).to_f32(),
+        .None => fallback,
+    }
+}
+
+priv fn binary_copy(t: Tensor) -> Tensor {
+    let data: Vec<f32> = Vec.with_capacity<f32>(t.data.len())
+    for i in 0..t.data.len() { data.push(if t.data[i] > 0.5f32 { 1.0f32 } else { 0.0f32 }) }
+    Tensor.from_vec(move data, t.shape)
+}
+
+priv fn ascii_art(mean: Tensor, b: u64, s: u64) -> str {
+    let h = mean.shape.dims[2]
+    let w = mean.shape.dims[3]
+    let c = mean.shape.dims[4]
+    let s_count = mean.shape.dims[1]
+    let pal: [u8; 10] = [32u8, 46u8, 58u8, 45u8, 61u8, 43u8, 42u8, 35u8, 37u8, 64u8]
+    let out = std.bytes.Bytes.new()
+    for hi in 0..h {
+        for wi in 0..w {
+            let idx = (((b * s_count + s) * h + hi) * w + wi) * c
+            let v = std.f32.clamp(mean.data[idx], 0.0f32, 1.0f32)
+            let pi = std.f32.clamp(v * 9.0f32, 0.0f32, 9.0f32).to_u64()
+            out.push_byte(pal[pi])
+        }
+        out.push_byte(10u8)
+    }
+    std.bytes.Bytes.to_str_ascii(out) ?? ""
+}
+
+priv fn evaluate_cifar_file(
+    mut m: Model,
+    path: str,
+    label_bytes: u64,
+    rows: u64,
+    batch: u64,
+) -> f32 needs { std.sys.Fs, std.tasks.Tasks, blas.Blas } fails { std.sys.IoError } {
+    let stream = CifarStream.open(path, label_bytes)?
+    let total = CifarStream.len(stream)
+    let take = if rows < total { rows } else { total }
+    let loss = evaluate_cifar_stream(mut m, stream, take, batch)
+    let _ = CifarStream.close(move stream) ?? ()
+    loss
+}
+
+priv fn build_config(kind: str, likelihood: str, smoke: bool, mlp_hidden: u64) -> Config {
+    if smoke {
+        let c = Config.new(8u64, 8u64, 1u64, 4u64)
+            .with_enc_arch(Arch.Mlp)
+            .with_dec_arch(Arch.Mlp)
+            .with_enc_mlp_hidden([16u64, 8u64])
+            .with_dec_mlp_hidden([8u64, 16u64])
+            .with_posterior(PosteriorKind.Diagonal)
+            .with_noise(NoiseKind.PixelwiseHeteroscedastic)
+            .with_noise_std(0.1f32)
+            .with_likelihood_activation(Activation.Sigmoid)
+        if likelihood == "bernoulli" { c.with_likelihood(LikelihoodKind.Bernoulli) } else { c.with_likelihood(LikelihoodKind.Gaussian) }
+    } else if kind == "tutorial" {
+        assert likelihood == "bernoulli"
+        Config.mnist_tutorial()
+    } else if kind == "scaled" {
+        assert likelihood == "bernoulli"
+        Config.mnist_scaled(mlp_hidden)
+    } else if kind == "cifar" || kind == "cifar100" {
+        assert likelihood == "bernoulli"
+        Config.cifar_cnn()
+    } else if kind == "res64" {
+        assert likelihood == "bernoulli"
+        Config.res64_cnn()
+    } else if kind == "notebook" {
+        let c = Config.mnist_notebook()
+        if likelihood == "bernoulli" {
+            c.with_likelihood(LikelihoodKind.Bernoulli)
+                .with_posterior(PosteriorKind.Diagonal)
+        } else {
+            c
+        }
+    } else if kind == "cnn" {
+        let c = Config.new(28u64, 28u64, 1u64, 8u64)
+            .with_enc_cnn_chans([1u64, 8u64, 16u64, 16u64])
+            .with_dec_cnn_chans([8u64, 16u64, 8u64, 1u64])
+            .with_kernel_size(4u64)
+            .with_posterior(PosteriorKind.Diagonal)
+            .with_noise(NoiseKind.PixelwiseHeteroscedastic)
+            .with_noise_std(0.1f32)
+            .with_likelihood_activation(Activation.Sigmoid)
+        if likelihood == "bernoulli" { c.with_likelihood(LikelihoodKind.Bernoulli) } else { c.with_likelihood(LikelihoodKind.Gaussian) }
+    } else {
+        let c = Config.new(28u64, 28u64, 1u64, 8u64)
+            .with_enc_arch(Arch.Mlp)
+            .with_dec_arch(Arch.Mlp)
+            .with_enc_mlp_hidden([32u64, 16u64])
+            .with_dec_mlp_hidden([16u64, 32u64])
+            .with_posterior(PosteriorKind.Diagonal)
+            .with_noise(NoiseKind.PixelwiseHeteroscedastic)
+            .with_noise_std(0.1f32)
+            .with_likelihood_activation(Activation.Sigmoid)
+        if likelihood == "bernoulli" { c.with_likelihood(LikelihoodKind.Bernoulli) } else { c.with_likelihood(LikelihoodKind.Gaussian) }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        blas.cblas.Sys,
+        blas.cblas.Live,
+    } {
+        let mode = env_str("VAE_MODE", "smoke")
+        let smoke = mode != "train" && mode != "startup"
+        let kind = env_str("VAE_CONFIG", "mlp")
+        let likelihood = env_str("VAE_LIKELIHOOD", if kind == "tutorial" || kind == "scaled" || kind == "cifar" || kind == "cifar100" || kind == "res64" { "bernoulli" } else { "gaussian" })
+        let seed = env_u64("SEED", 42u64)
+        let batch = env_u64("BATCH", if smoke { 8u64 } else if kind == "tutorial" || kind == "scaled" || kind == "res64" { 100u64 } else if kind == "cifar" || kind == "cifar100" { 32u64 } else { 8u64 })
+        let steps = env_u64("STEPS", if smoke { 400u64 } else { 200u64 })
+        let mlp_hidden = env_u64("MLP_H", 400u64)
+        let lr = env_f32("LR", if smoke { 0.005f32 } else { 0.001f32 })
+        let gemm_backend = if env_str("VAE_BACKEND", "pure") == "cblas" {
+            GemmBackend.Cblas
+        } else {
+            GemmBackend.Pure
+        }
+        let backend_label = if gemm_backend is GemmBackend.Cblas { "cblas" } else { "pure" }
+        let config = build_config(kind, likelihood, smoke, mlp_hidden).with_prior_std(1.0f32).with_gemm_backend(gemm_backend)
+        let deterministic = env_u64("DET", 0u64) != 0u64
+        let m: Model = if deterministic { Model.new_deterministic(config, seed) } else { Model.new_random(config, seed) }
+        if env_u64("VAE_SELFCHECK", 0u64) != 0u64 && !primitives_selfcheck() {
+            std.sys.Stdio.eprintln("native primitive self-check failed")
+            return 1u8
+        }
+        let rng: std.rand.Rng = if env_u64("VAE_STREAM_RNG", 0u64) != 0u64 {
+            stream_rng(seed, 0u64)
+        } else {
+            std.rand.seeded(seed ^ 0x9e3779b97f4a7c15u64)
+        }
+        if mode == "startup" {
+            std.sys.Stdio.write_out("STARTUP params=${m.param_count()} backend=$backend_label\n") ?? ()
+            return 0u8
+        }
+        if kind == "tutorial" || kind == "scaled" {
+            let dir = env_str("DATA_DIR", "/tmp/vae-data")
+            let train = env_u64("TRAIN", 1u64) != 0u64
+            let take = env_u64("TRAIN_N", if kind == "tutorial" { 60_000u64 } else { batch * 20u64 })
+            let images_name = if train { "train-images-idx3-ubyte.gz" } else { "t10k-images-idx3-ubyte.gz" }
+            let labels_name = if train { "train-labels-idx1-ubyte.gz" } else { "t10k-labels-idx1-ubyte.gz" }
+            let data = try {
+                load_mnist_u8("$dir/$images_name", "$dir/$labels_name", take)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("failed to read MNIST data in $dir: ${std.text.show(kind)}")
+                    return 1u8
+                }
+                _ => {
+                    std.sys.Stdio.eprintln("failed to decompress MNIST gzip in $dir")
+                    return 1u8
+                }
+            }
+            let rows = data.count
+            let epochs = env_u64("EPOCHS", if kind == "tutorial" { 30u64 } else { 1u64 })
+            assert epochs > 0u64
+            m.reset_optimizer()
+            m.zero_grad()
+            let losses: Vec<f32> = Vec.with_capacity<f32>(epochs)
+            let eval_every = env_u64("EVAL_EVERY", 0u64)
+            let eval_data: MnistU8 = if eval_every > 0u64 {
+                let eval_take = env_u64("EVAL_N", 10_000u64)
+                try {
+                    load_mnist_u8("$dir/t10k-images-idx3-ubyte.gz", "$dir/t10k-labels-idx1-ubyte.gz", eval_take)?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        std.sys.Stdio.eprintln("failed to read MNIST evaluation data in $dir: ${std.text.show(kind)}")
+                        return 1u8
+                    }
+                    _ => {
+                        std.sys.Stdio.eprintln("failed to decompress MNIST evaluation gzip in $dir")
+                        return 1u8
+                    }
+                }
+            } else {
+                MnistU8 { images: [], labels: [], count: 0u64 }
+            }
+            let train_ns: u64 = 0u64
+            let eval_ns: u64 = 0u64
+            for epoch in 0..epochs {
+                let epoch_start = std.perf.now_ns()
+                let average_loss = train_shuffled_epoch(mut m, data, batch, lr, mut rng)
+                let epoch_ns = std.perf.now_ns() - epoch_start
+                train_ns += epoch_ns
+                let epoch_ms = epoch_ns.to_f64() / 1_000_000.0
+                losses.push(average_loss)
+                std.sys.Stdio.write_out("TUTORIAL_EPOCH epoch=${epoch + 1u64} loss=$average_loss elapsed_ms=$epoch_ms\n") ?? ()
+                if eval_every > 0u64 && (epoch + 1u64) % eval_every == 0u64 {
+                    let eval_start = std.perf.now_ns()
+                    let eval_loss = evaluate_mnist_u8(mut m, eval_data, 100u64)
+                    eval_ns += std.perf.now_ns() - eval_start
+                    std.sys.Stdio.write_out("TUTORIAL_EVAL epoch=${epoch + 1u64} loss=$eval_loss train_ns=$train_ns\n") ?? ()
+                }
+            }
+            let train_ms = train_ns.to_f64() / 1_000_000.0
+            let eval_ms = eval_ns.to_f64() / 1_000_000.0
+            let images = epochs * (rows / batch) * batch
+            let images_per_s = images.to_f64() * 1000.0 / train_ms
+            let peak_rss_mib = (std.perf.peak_rss_bytes() ?? 0u64).to_f64() / 1_048_576.0
+            std.sys.Stdio.write_out("TUTORIAL_SUMMARY params=${m.param_count()} rows=$rows batch=$batch epochs=$epochs steps=${m.adam_step} workers=${std.tasks.Tasks.width()} backend=$backend_label train_ms=$train_ms eval_ms=$eval_ms images_per_s=$images_per_s peak_rss_mib=$peak_rss_mib\n") ?? ()
+            std.sys.Stdio.write_out("TUTORIAL_LOSS first=${losses[0u64]} last=${losses[losses.len() - 1u64]}\n") ?? ()
+            return 0u8
+        }
+        if kind == "cifar" || kind == "cifar100" {
+            let is100 = kind == "cifar100"
+            let label = if is100 { "CIFAR-100" } else { "CIFAR-10" }
+            let dir = env_str("DATA_DIR", if is100 { "/tmp/vae-cifar100/cifar-100-binary" } else { "/tmp/vae-cifar" })
+            let train = env_u64("TRAIN", 1u64) != 0u64
+            let take = env_u64("TRAIN_N", 1024u64)
+            let file = if is100 {
+                if train { "train.bin" } else { "test.bin" }
+            } else {
+                if train { "data_batch_1.bin" } else { "test_batch.bin" }
+            }
+            let epochs = env_u64("EPOCHS", 5u64)
+            assert epochs > 0u64
+            m.reset_optimizer()
+            m.zero_grad()
+            let losses: Vec<f32> = Vec.with_capacity<f32>(epochs)
+            let eval_every = env_u64("EVAL_EVERY", 0u64)
+            let loader = env_str("VAE_LOADER", "stream")
+            if loader == "eager" {
+                let data = try {
+                    if is100 { load_cifar100_bin_eager("$dir/$file", take)? } else { load_cifar10_bin_eager("$dir/$file", take)? }
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        std.sys.Stdio.eprintln("failed to read $label data in $dir: ${std.text.show(kind)}")
+                        return 1u8
+                    }
+                }
+                let rows = data.shape.dims[0]
+                let eval_data: Tensor = if eval_every > 0u64 {
+                    let eval_take = env_u64("EVAL_N", 256u64)
+                    let eval_file = if is100 { "test.bin" } else { "test_batch.bin" }
+                    try {
+                        if is100 { load_cifar100_bin("$dir/$eval_file", eval_take)? } else { load_cifar10_bin("$dir/$eval_file", eval_take)? }
+                    } catch {
+                        std.sys.IoError { kind, .. } => {
+                            std.sys.Stdio.eprintln("failed to read $label evaluation data in $dir: ${std.text.show(kind)}")
+                            return 1u8
+                        }
+                    }
+                } else {
+                    Tensor.zeros(Shape.of4(0u64, 32u64, 32u64, 3u64))
+                }
+                let train_ns: u64 = 0u64
+                let eval_ns: u64 = 0u64
+                for epoch in 0..epochs {
+                    let epoch_start = std.perf.now_ns()
+                    let average_loss = train_shuffled_epoch_tensor(mut m, data, batch, lr, mut rng)
+                    let epoch_ns = std.perf.now_ns() - epoch_start
+                    train_ns += epoch_ns
+                    losses.push(average_loss)
+                    std.sys.Stdio.write_out("CIFAR_EPOCH epoch=${epoch + 1u64} loss=$average_loss elapsed_ms=${epoch_ns.to_f64() / 1_000_000.0}\n") ?? ()
+                    if eval_every > 0u64 && (epoch + 1u64) % eval_every == 0u64 {
+                        let eval_start = std.perf.now_ns()
+                        let eval_loss = evaluate_tensor(mut m, eval_data, batch)
+                        eval_ns += std.perf.now_ns() - eval_start
+                        std.sys.Stdio.write_out("CIFAR_EVAL epoch=${epoch + 1u64} loss=$eval_loss train_ns=$train_ns\n") ?? ()
+                    }
+                }
+                let train_ms = train_ns.to_f64() / 1_000_000.0
+                let eval_ms = eval_ns.to_f64() / 1_000_000.0
+                let images = epochs * (rows / batch) * batch
+                let images_per_s = images.to_f64() * 1000.0 / train_ms
+                let peak_rss_mib = (std.perf.peak_rss_bytes() ?? 0u64).to_f64() / 1_048_576.0
+                std.sys.Stdio.write_out("CIFAR_SUMMARY params=${m.param_count()} rows=$rows batch=$batch epochs=$epochs steps=${m.adam_step} workers=${std.tasks.Tasks.width()} backend=$backend_label train_ms=$train_ms eval_ms=$eval_ms images_per_s=$images_per_s peak_rss_mib=$peak_rss_mib\n") ?? ()
+                std.sys.Stdio.write_out("CIFAR_LOSS first=${losses[0u64]} last=${losses[losses.len() - 1u64]}\n") ?? ()
+                return 0u8
+            }
+            let label_bytes: u64 = if is100 { 1u64 } else { 0u64 }
+            let train_stream = try {
+                CifarStream.open("$dir/$file", label_bytes)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("failed to open $label data in $dir: ${std.text.show(kind)}")
+                    return 1u8
+                }
+            }
+            let total_rows = CifarStream.len(train_stream)
+            let rows = if take < total_rows { take } else { total_rows }
+            assert rows > 0u64
+            // Eval opens its own mmap stream per evaluation and reuses one BatchRing.
+            let eval_take = env_u64("EVAL_N", 256u64)
+            let eval_file = if is100 { "test.bin" } else { "test_batch.bin" }
+            let train_ns: u64 = 0u64
+            let eval_ns: u64 = 0u64
+            for epoch in 0..epochs {
+                let epoch_start = std.perf.now_ns()
+                let average_loss = train_shuffled_epoch_cifar(mut m, train_stream, rows, batch, lr, mut rng)
+                let epoch_ns = std.perf.now_ns() - epoch_start
+                train_ns += epoch_ns
+                losses.push(average_loss)
+                std.sys.Stdio.write_out("CIFAR_EPOCH epoch=${epoch + 1u64} loss=$average_loss elapsed_ms=${epoch_ns.to_f64() / 1_000_000.0}\n") ?? ()
+                if eval_every > 0u64 && (epoch + 1u64) % eval_every == 0u64 {
+                    let eval_start = std.perf.now_ns()
+                    let eval_loss = try {
+                        evaluate_cifar_file(mut m, "$dir/$eval_file", label_bytes, eval_take, batch)?
+                    } catch {
+                        std.sys.IoError { kind, .. } => {
+                            std.sys.Stdio.eprintln("failed to read $label evaluation data in $dir: ${std.text.show(kind)}")
+                            let _ = CifarStream.close(move train_stream) ?? ()
+                            return 1u8
+                        }
+                    }
+                    eval_ns += std.perf.now_ns() - eval_start
+                    std.sys.Stdio.write_out("CIFAR_EVAL epoch=${epoch + 1u64} loss=$eval_loss train_ns=$train_ns\n") ?? ()
+                }
+            }
+            let train_ms = train_ns.to_f64() / 1_000_000.0
+            let eval_ms = eval_ns.to_f64() / 1_000_000.0
+            let images = epochs * (rows / batch) * batch
+            let images_per_s = images.to_f64() * 1000.0 / train_ms
+            let peak_rss_mib = (std.perf.peak_rss_bytes() ?? 0u64).to_f64() / 1_048_576.0
+            std.sys.Stdio.write_out("CIFAR_SUMMARY params=${m.param_count()} rows=$rows batch=$batch epochs=$epochs steps=${m.adam_step} workers=${std.tasks.Tasks.width()} backend=$backend_label train_ms=$train_ms eval_ms=$eval_ms images_per_s=$images_per_s peak_rss_mib=$peak_rss_mib\n") ?? ()
+            std.sys.Stdio.write_out("CIFAR_LOSS first=${losses[0u64]} last=${losses[losses.len() - 1u64]}\n") ?? ()
+            let _ = CifarStream.close(move train_stream) ?? ()
+            return 0u8
+        }
+        if kind == "res64" {
+            let take = env_u64("TRAIN_N", batch * 20u64)
+            let data = synthetic_images(take, 64u64, 64u64, 3u64)
+            let rows = data.shape.dims[0]
+            let epochs = env_u64("EPOCHS", 1u64)
+            assert epochs > 0u64
+            m.reset_optimizer()
+            m.zero_grad()
+            let losses: Vec<f32> = Vec.with_capacity<f32>(epochs)
+            let eval_every = env_u64("EVAL_EVERY", 0u64)
+            let eval_data: Tensor = if eval_every > 0u64 {
+                synthetic_images(env_u64("EVAL_N", 128u64), 64u64, 64u64, 3u64)
+            } else {
+                Tensor.zeros(Shape.of4(0u64, 64u64, 64u64, 3u64))
+            }
+            let train_ns: u64 = 0u64
+            let eval_ns: u64 = 0u64
+            for epoch in 0..epochs {
+                let epoch_start = std.perf.now_ns()
+                let average_loss = train_shuffled_epoch_tensor(mut m, data, batch, lr, mut rng)
+                let epoch_ns = std.perf.now_ns() - epoch_start
+                train_ns += epoch_ns
+                losses.push(average_loss)
+                std.sys.Stdio.write_out("CIFAR_EPOCH epoch=${epoch + 1u64} loss=$average_loss elapsed_ms=${epoch_ns.to_f64() / 1_000_000.0}\n") ?? ()
+                if eval_every > 0u64 && (epoch + 1u64) % eval_every == 0u64 {
+                    let eval_start = std.perf.now_ns()
+                    let eval_loss = evaluate_tensor(mut m, eval_data, batch)
+                    eval_ns += std.perf.now_ns() - eval_start
+                    std.sys.Stdio.write_out("CIFAR_EVAL epoch=${epoch + 1u64} loss=$eval_loss train_ns=$train_ns\n") ?? ()
+                }
+            }
+            let train_ms = train_ns.to_f64() / 1_000_000.0
+            let eval_ms = eval_ns.to_f64() / 1_000_000.0
+            let images = epochs * (rows / batch) * batch
+            let images_per_s = images.to_f64() * 1000.0 / train_ms
+            let peak_rss_mib = (std.perf.peak_rss_bytes() ?? 0u64).to_f64() / 1_048_576.0
+            std.sys.Stdio.write_out("CIFAR_SUMMARY params=${m.param_count()} rows=$rows batch=$batch epochs=$epochs steps=${m.adam_step} workers=${std.tasks.Tasks.width()} backend=$backend_label train_ms=$train_ms eval_ms=$eval_ms images_per_s=$images_per_s peak_rss_mib=$peak_rss_mib\n") ?? ()
+            std.sys.Stdio.write_out("CIFAR_LOSS first=${losses[0u64]} last=${losses[losses.len() - 1u64]}\n") ?? ()
+            return 0u8
+        }
+        let data: Tensor = if smoke {
+            let n = env_u64("SYNTH_N", 64u64)
+            let imgs = synthetic_images(n, config.image_h, config.image_w, config.channels)
+            if likelihood == "bernoulli" && kind != "tutorial" { binary_copy(imgs) } else { imgs }
+        } else {
+            let dir = env_str("DATA_DIR", "/tmp/vae-data")
+            let train = env_u64("TRAIN", 1u64) != 0u64
+            let take = env_u64("TRAIN_N", if kind == "tutorial" { 60_000u64 } else { 512u64 })
+            let images_name = if train { "train-images-idx3-ubyte.gz" } else { "t10k-images-idx3-ubyte.gz" }
+            let labels_name = if train { "train-labels-idx1-ubyte.gz" } else { "t10k-labels-idx1-ubyte.gz" }
+            let loaded = try {
+                load_mnist("$dir/$images_name", "$dir/$labels_name", take)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("failed to read MNIST data in $dir: ${std.text.show(kind)}")
+                    return 1u8
+                }
+                _ => {
+                    std.sys.Stdio.eprintln("failed to decompress MNIST gzip in $dir")
+                    return 1u8
+                }
+            }
+            if likelihood == "bernoulli" && kind != "tutorial" { binary_copy(loaded.images) } else { loaded.images }
+        }
+        let rows = data.shape.dims[0]
+        let tcfg = TrainConfig.defaults()
+            .with_lr(lr)
+            .with_num_samples(1u64)
+            .with_batch_size(batch)
+            .with_max_epochs(steps)
+            .with_beta_nll(false)
+            .with_beta(0.5f32)
+            .with_early_stopping(false)
+            .with_min_es_iters(300u64)
+            .with_ref_es_iters(100u64)
+            .with_smooth_es_iters(100u64)
+            .with_es_thresh(0.01f32)
+        let t0 = std.perf.now_ns()
+        let report = train_model(mut m, data, tcfg, mut rng)
+        let elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        let n = report.elbo.len()
+        let first_elbo = report.elbo[0u64]
+        let last_elbo = report.elbo[n - 1u64]
+        let first_rmse = report.rmse[0u64]
+        let last_rmse = report.rmse[n - 1u64]
+        std.sys.Stdio.write_out("vae port mode=$mode config=$kind likelihood=$likelihood params=${m.param_count()} rows=$rows batch=$batch steps=${report.epochs_run} lr=$lr elapsed_ms=$elapsed_ms\n") ?? ()
+        std.sys.Stdio.write_out("elbo first=$first_elbo last=$last_elbo | rmse first=$first_rmse last=$last_rmse\n") ?? ()
+        // Reconstruct the first training image via the posterior mean (eps = 0).
+        let sample_elems = data.shape.dims[1] * data.shape.dims[2] * data.shape.dims[3]
+        let eval = Tensor.from_vec(copy_range(data, 0u64, sample_elems), Shape.of4(1u64, config.image_h, config.image_w, config.channels))
+        let eps0 = Tensor.filled(Shape.of3(1u64, 1u64, config.latent_dim), 0.0f32)
+        let er = m.elbo_forward_eps(eval, 1u64, false, 0.5f32, move eps0)
+        let g = m.generate(er.z)
+        let eval5 = eval.reshape(Shape.of5(1u64, 1u64, config.image_h, config.image_w, config.channels))
+        std.sys.Stdio.write_out("input (first sample):\n${ascii_art_with_input(eval5, 0u64, 0u64)}\nreconstruction (posterior mean):\n${ascii_art(g.mean, 0u64, 0u64)}\n") ?? ()
+        // Prior decode sample.
+        let zr: std.rand.Rng = std.rand.seeded(seed ^ 0xa5a5a5a55a5a5a5au64)
+        let z = Tensor.zeros(Shape.of3(1u64, 1u64, config.latent_dim))
+        for elem in mut z.data { elem = zr.normal_f32() * config.prior_std }
+        let gp = m.generate(z)
+        std.sys.Stdio.write_out("prior sample:\n${ascii_art(gp.mean, 0u64, 0u64)}") ?? ()
+        0u8
+    }
+}
+
+priv fn ascii_art_with_input(x: Tensor, b: u64, s: u64) -> str {
+    ascii_art(x, b, s)
+}
+
+priv fn copy_range(t: Tensor, start: u64, count: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity<f32>(count)
+    for i in 0..count { v.push(t.data[start + i]) }
+    v
+}

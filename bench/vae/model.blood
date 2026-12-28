@@ -1,0 +1,938 @@
+/// VAE model: configurable MLP/CNN encoder and decoder, diagonal or full-covariance Gaussian
+/// posterior, Gaussian (homoscedastic / imagewise / pixelwise heteroscedastic) or Bernoulli
+/// likelihood, beta-NLL ELBO, exact reverse-mode gradients, sampling, and generation.
+namespace vae;
+
+priv const LN_SQRT_2PI: f32 = 0.9189385332046727f32;
+
+/// Trainable VAE. Mirrors `Sheev13/vae`'s `VAE`, `Encoder`, `Decoder`, `DiagonalGaussian`,
+/// `FullCovarianceGaussian`, `GaussianLikelihood`, and `BernoulliLikelihood`.
+pub struct Model {
+    pub config: Config,
+    pub encoder: Net,
+    pub decoder: Net,
+    pub noise_log_std: f32,
+    pub g_noise_log_std: f32,
+    pub m_noise_log_std: f32,
+    pub v_noise_log_std: f32,
+    pub adam_step: u64,
+    pub grad_enabled: bool,
+}
+
+priv fn empty_tensor() -> Tensor {
+    Tensor.zeros(Shape.of1(0u64))
+}
+
+pub fn Model.new(config: Config) -> Model {
+    let noise_ls: f32 = if config.likelihood == LikelihoodKind.Gaussian { std.f32.ln(config.noise_std) } else { 0.0f32 }
+    let encoder = build_encoder(config)
+    let decoder = build_decoder(config)
+    encoder.set_gemm_backend(config.gemm_backend)
+    decoder.set_gemm_backend(config.gemm_backend)
+    Model {
+        config: copy_config(config),
+        encoder,
+        decoder,
+        noise_log_std: noise_ls,
+        g_noise_log_std: 0.0f32,
+        m_noise_log_std: 0.0f32,
+        v_noise_log_std: 0.0f32,
+        adam_step: 0u64,
+        grad_enabled: true,
+    }
+}
+
+/// Explicit execution mode flag: `false` skips cached forward tensors for inference/eval.
+pub fn Model.set_grad_enabled(mut m: Model, enabled: bool) {
+    m.grad_enabled = enabled
+}
+
+pub fn Model.set_eval(mut m: Model, eval_mode: bool) {
+    m.grad_enabled = !eval_mode
+}
+
+/// Fills all encoder/decoder parameter tensors (weight then bias per layer) with `det_value`
+/// continuing from `seed`, sets `noise_log_std = -2.0`, and clears gradients/optimizer state.
+pub fn Model.fill_deterministic(mut m: Model, seed: u64) {
+    let k: u64 = seed
+    for layer in mut m.encoder.layers { k = layer.fill_det(k) }
+    for layer in mut m.decoder.layers { k = layer.fill_det(k) }
+    m.noise_log_std = -2.0f32
+    m.zero_grad()
+    m.reset_optimizer()
+}
+
+pub fn Model.new_deterministic(config: Config, seed: u64) -> Model {
+    let m = Model.new(config)
+    m.fill_deterministic(seed)
+    m
+}
+
+/// Initializes weights with the same uniform bounds as PyTorch's default `nn.Linear`/`nn.Conv*`
+/// initialization (`kaiming_uniform_(a=sqrt(5))` weight and bias in `[-1/sqrt(fan_in), 1/sqrt(fan_in)]`).
+pub fn Model.init_random(mut m: Model, seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    for layer in mut m.encoder.layers { init_layer(mut layer, mut rng) }
+    for layer in mut m.decoder.layers { init_layer(mut layer, mut rng) }
+    m.noise_log_std = if m.config.likelihood == LikelihoodKind.Gaussian { std.f32.ln(m.config.noise_std) } else { 0.0f32 }
+    m.zero_grad()
+    m.reset_optimizer()
+}
+
+pub fn Model.new_random(config: Config, seed: u64) -> Model {
+    let m = Model.new(config)
+    m.init_random(seed)
+    m
+}
+
+priv fn init_layer(mut l: Layer, mut rng: std.rand.Rng) {
+    let fan_in: u64 = match l.kind {
+        LayerKind.Linear { in_dim, out_dim } => in_dim,
+        LayerKind.FusedLinear { in_dim, out_dim, activation } => in_dim,
+        LayerKind.Conv2d { in_c, out_c, kh, kw, stride, pad } => in_c * kh * kw,
+        LayerKind.ConvTranspose2d { in_c, out_c, kh, kw, stride, pad } => out_c * kh * kw,
+        LayerKind.AdaptiveAvgPool => 0u64,
+        LayerKind.Upsample { out_h, out_w } => 0u64,
+        LayerKind.Relu => 0u64,
+    }
+    if fan_in == 0u64 { return }
+    let bound = 1.0f32 / std.f32.sqrt(fan_in.to_f32())
+    for elem in mut l.w { elem = rng.range_f32(-bound, bound) }
+    for elem in mut l.b { elem = rng.range_f32(-bound, bound) }
+}
+
+/// Total trainable scalars (Gaussian likelihood includes the scalar `log_std`, matching
+/// `model.parameters()`; Bernoulli has no such parameter).
+pub fn Model.param_count(m: Model) -> u64 {
+    let n: u64 = 0u64
+    for l in m.encoder.layers { n += l.param_count() }
+    for l in m.decoder.layers { n += l.param_count() }
+    if m.config.likelihood == LikelihoodKind.Gaussian { n += 1u64 }
+    n
+}
+
+pub fn Model.zero_grad(mut m: Model) {
+    for layer in mut m.encoder.layers { layer.zero_grad() }
+    for layer in mut m.decoder.layers { layer.zero_grad() }
+    m.g_noise_log_std = 0.0f32
+}
+
+pub fn Model.zero_grad_lazy(mut m: Model) {
+    for layer in mut m.encoder.layers { layer.zero_grad_lazy() }
+    for layer in mut m.decoder.layers { layer.zero_grad_lazy() }
+    m.g_noise_log_std = 0.0f32
+}
+
+pub fn Model.reset_optimizer(mut m: Model) {
+    for layer in mut m.encoder.layers { layer.reset_optimizer() }
+    for layer in mut m.decoder.layers { layer.reset_optimizer() }
+    m.m_noise_log_std = 0.0f32
+    m.v_noise_log_std = 0.0f32
+    m.adam_step = 0u64
+}
+
+pub struct EncodeOut {
+    pub raw: Tensor,
+    pub cache: Vec<Tensor>,
+}
+
+priv fn Model.encode_core(mut m: Model, x: Tensor, record: bool) -> EncodeOut needs { std.tasks.Tasks, blas.Blas } {
+    assert x.shape.ndim == 4u64
+    let batch = x.shape.dims[0]
+    let h = x.shape.dims[1]
+    let w = x.shape.dims[2]
+    let c = x.shape.dims[3]
+    assert h == m.config.image_h && w == m.config.image_w && c == m.config.channels
+    let inp: Tensor = match m.config.enc_arch {
+        Arch.Mlp => {
+            let data: Vec<f32> = []
+            for i in 0..x.data.len() { data.push(x.data[i]) }
+            Tensor.from_vec(move data, Shape.of2(batch, h * w * c))
+        }
+        Arch.Cnn => nhwc_to_nchw(x),
+    }
+    let batch_res = m.encoder.forward_mode(move inp, record)
+    let out = batch_res.0
+    let cache = batch_res.1
+    let enc_dim = m.config.latent_dim * posterior_multiplier(m.config)
+    match m.config.enc_arch {
+        Arch.Mlp => {
+            assert out.shape.ndim == 2u64 && out.shape.dims[0] == batch && out.shape.dims[1] == enc_dim
+            EncodeOut { raw: out, cache }
+        }
+        Arch.Cnn => {
+            assert out.shape.ndim == 4u64
+            assert out.shape.dims[0] == batch && out.shape.dims[1] == enc_dim
+            assert out.shape.dims[2] == 1u64 && out.shape.dims[3] == 1u64
+            EncodeOut { raw: out.reshape(Shape.of2(batch, enc_dim)), cache }
+        }
+    }
+}
+
+/// Encoder forward. Returns raw encoder logits `[B, latent_dim * posterior_multiplier]` and the
+/// layer-input cache for [[Model.elbo_backward]].
+pub fn Model.encode(mut m: Model, x: Tensor) -> EncodeOut needs { std.tasks.Tasks, blas.Blas } {
+    m.encode_core(x, true)
+}
+
+pub struct DecodeOut {
+    /// Raw decoder output in NHWC layout `[B, S, H, W, channels * likelihood_multiplier]`.
+    pub raw_nhwc: Tensor,
+    pub cache: Vec<Tensor>,
+}
+
+priv fn Model.decode_core(mut m: Model, z: Tensor, record: bool) -> DecodeOut needs { std.tasks.Tasks, blas.Blas } {
+    assert z.shape.ndim == 3u64
+    let batch = z.shape.dims[0]
+    let num_samples = z.shape.dims[1]
+    let latent = z.shape.dims[2]
+    assert latent == m.config.latent_dim
+    let bs = batch * num_samples
+    let h = m.config.image_h
+    let w = m.config.image_w
+    let d = m.config.channels * likelihood_multiplier(m.config)
+    let z_flat: Tensor = Tensor {
+        data: z.data.clone(),
+        shape: Shape.of2(bs, latent),
+    }
+    match m.config.dec_arch {
+        Arch.Mlp => {
+            let net_in = z_flat
+            let dec_res = m.decoder.forward_mode(move net_in, record)
+            let out = dec_res.0
+            let cache = dec_res.1
+            assert out.shape.ndim == 2u64
+            assert out.shape.dims[0] == bs && out.shape.dims[1] == h * w * d
+            let raw = out.reshape(Shape.of5(batch, num_samples, h, w, d))
+            DecodeOut { raw_nhwc: raw, cache }
+        }
+        Arch.Cnn => {
+            let net_in = z_flat.reshape(Shape.of4(bs, latent, 1u64, 1u64))
+            let dec_res = m.decoder.forward_mode(move net_in, record)
+            let out = dec_res.0
+            let cache = dec_res.1
+            assert out.shape.ndim == 4u64
+            assert out.shape.dims[0] == bs && out.shape.dims[1] == d
+            assert out.shape.dims[2] == h && out.shape.dims[3] == w
+            let nhwc = nchw_to_nhwc(out)
+            let raw = nhwc.reshape(Shape.of5(batch, num_samples, h, w, d))
+            DecodeOut { raw_nhwc: raw, cache }
+        }
+    }
+}
+
+/// Decoder forward from latent samples `z` `[B, S, latent_dim]` to raw NHWC logits.
+pub fn Model.decode(mut m: Model, z: Tensor) -> DecodeOut needs { std.tasks.Tasks, blas.Blas } {
+    m.decode_core(z, true)
+}
+
+@derive(Copy)
+pub struct Metrics {
+    pub elbo: f32,
+    pub ll: f32,
+    pub kl: f32,
+    pub rmse: f32,
+    pub noise: f32,
+    pub has_noise: bool,
+    pub beta_nll: bool,
+}
+
+pub struct ElboCache {
+    pub eps: Tensor,
+    pub enc_cache: Vec<Tensor>,
+    pub dec_cache: Vec<Tensor>,
+    pub dec_out: Tensor,
+    pub probs: Tensor,
+    pub loc: Tensor,
+    pub std: Tensor,
+    pub var: Tensor,
+    pub exp_logvar: Tensor,
+    pub ltri: Tensor,
+    pub chol: Tensor,
+    pub batch: u64,
+    pub num_samples: u64,
+    pub beta_nll: bool,
+    pub beta: f32,
+}
+
+pub struct ElboResult {
+    pub z: Tensor,
+    pub elbo_per_sample: Vec<f32>,
+    pub metrics: Metrics,
+    pub cache: ElboCache,
+}
+
+priv fn elbo_batch_scale(config: Config, batch: u64) -> f32 {
+    match config.elbo_reduction {
+        ElboReduction.Mean => 1.0f32 / batch.to_f32(),
+        ElboReduction.Sum => 1.0f32,
+    }
+}
+
+priv fn apply_act(kind: Activation, x: f32) -> f32 {
+    match kind {
+        Activation.Sigmoid => sigmoid(x),
+        Activation.Identity => x,
+    }
+}
+
+priv fn d_apply_act(kind: Activation, x: f32, loc: f32) -> f32 {
+    match kind {
+        Activation.Sigmoid => loc * (1.0f32 - loc),
+        Activation.Identity => 1.0f32,
+    }
+}
+
+/// Deterministic-epsilon ELBO forward. This is the exact forward path of `VAE.elbo` with the
+/// reparameterized samples supplied explicitly (allowing bit-level parity against PyTorch).
+pub fn Model.elbo_forward_eps(
+    mut m: Model,
+    x: Tensor,
+    num_samples: u64,
+    beta_nll: bool,
+    beta: f32,
+    move eps: Tensor,
+) -> ElboResult needs { std.tasks.Tasks, blas.Blas } {
+    let config = m.config
+    assert x.shape.ndim == 4u64
+    let batch = x.shape.dims[0]
+    let h = x.shape.dims[1]
+    let w = x.shape.dims[2]
+    let c = x.shape.dims[3]
+    assert h == config.image_h && w == config.image_w && c == config.channels
+    assert num_samples > 0u64
+    let s_count = num_samples
+    let latent = config.latent_dim
+    assert eps.shape.ndim == 3u64
+    assert eps.shape.dims[0] == batch && eps.shape.dims[1] == s_count && eps.shape.dims[2] == latent
+    assert latent > 0u64
+
+    let record = m.grad_enabled
+    let enc = m.encode_core(x, record)
+    let enc_dim = latent * posterior_multiplier(config)
+    let prior_var = config.prior_std * config.prior_std
+    assert prior_var > 0.0f32
+    let inv_prior_var = 1.0f32 / prior_var
+
+    let loc = Tensor.zeros(Shape.of2(batch, latent))
+    let diag_std = empty_tensor()
+    let diag_var = empty_tensor()
+    let diag_exp = empty_tensor()
+    let ltri = empty_tensor()
+    let chol = empty_tensor()
+    let cov_jitters: Vec<f32> = Vec.filled<f32>(batch, 0.0f32)
+    let z = Tensor.zeros(Shape.of3(batch, s_count, latent))
+
+    match config.posterior {
+        PosteriorKind.Diagonal => {
+            diag_std = Tensor.zeros(Shape.of2(batch, latent))
+            diag_var = Tensor.zeros(Shape.of2(batch, latent))
+            diag_exp = Tensor.zeros(Shape.of2(batch, latent))
+            for b in 0..batch {
+                let base = b * enc_dim
+                for l in 0..latent {
+                    let mu = enc.raw.data[base + l]
+                    let lv = enc.raw.data[base + latent + l]
+                    let ev = std.f32.exp(lv)
+                    let v = ev + config.diagonal_jitter
+                    let sd = std.f32.sqrt(v)
+                    let idx = b * latent + l
+                    loc.data[idx] = mu
+                    diag_exp.data[idx] = ev
+                    diag_var.data[idx] = v
+                    diag_std.data[idx] = sd
+                }
+            }
+        }
+        PosteriorKind.FullCovariance => {
+            ltri = Tensor.zeros(Shape.of3(batch, latent, latent))
+            chol = Tensor.zeros(Shape.of3(batch, latent, latent))
+            for b in 0..batch {
+                let base = b * enc_dim
+                for l in 0..latent { loc.data[b * latent + l] = enc.raw.data[base + l] }
+                let l3 = b * latent * latent
+                let l2 = latent * latent
+                for i in 0..latent {
+                    for j in 0..latent {
+                        let v = if i <= j { enc.raw.data[base + latent + i * latent + j] } else { 0.0f32 }
+                        ltri.data[l3 + i * latent + j] = v
+                    }
+                }
+                let cov: Vec<f32> = Vec.filled<f32>(latent * latent, 0.0f32)
+                for i in 0..latent {
+                    for j in 0..latent {
+                        let acc: f32 = 0.0f32
+                        for k in 0..latent {
+                            acc += ltri.data[l3 + i * latent + k] * ltri.data[l3 + j * latent + k]
+                        }
+                        cov[i * latent + j] = acc + 1e-8f32
+                    }
+                }
+                let ok: bool = false
+                let tries: u64 = 0u64
+                let jit_try: f32 = 0.0f32
+                while !ok && tries < 16u64 {
+                    ok = chol_try(cov.view_of(), latent, mut chol.data.slice_mut(l3, l3 + l2), jit_try)
+                    if !ok {
+                        jit_try = if jit_try == 0.0f32 { 1.0e-6f32 } else { jit_try * 10.0f32 }
+                        tries += 1u64
+                    }
+                }
+                assert ok
+                cov_jitters[b] = jit_try
+            }
+            let _ = l3_dummy()
+        }
+    }
+
+    // Reparameterized samples z = loc + scale * eps (diagonal) or loc + chol * eps (full).
+    match config.posterior {
+        PosteriorKind.Diagonal => {
+            for b in 0..batch {
+                for s in 0..s_count {
+                    for l in 0..latent {
+                        let idx = (b * s_count + s) * latent + l
+                        z.data[idx] = loc.data[b * latent + l] + diag_std.data[b * latent + l] * eps.data[idx]
+                    }
+                }
+            }
+        }
+        PosteriorKind.FullCovariance => {
+            for b in 0..batch {
+                let l3 = b * latent * latent
+                for s in 0..s_count {
+                    for i in 0..latent {
+                        let acc: f32 = loc.data[b * latent + i]
+                        for j in 0..i + 1u64 {
+                            acc += chol.data[l3 + i * latent + j] * eps.data[(b * s_count + s) * latent + j]
+                        }
+                        z.data[(b * s_count + s) * latent + i] = acc
+                    }
+                }
+            }
+        }
+    }
+
+    // KL(q || prior) per batch.
+    let kl_b: Vec<f32> = Vec.filled<f32>(batch, 0.0f32)
+    let ln_prior_var = std.f32.ln(prior_var)
+    for b in 0..batch {
+        let kl: f32 = 0.0f32
+        match config.posterior {
+            PosteriorKind.Diagonal => {
+                for l in 0..latent {
+                    let i = b * latent + l
+                    let v = diag_var.data[i]
+                    let mu = loc.data[i]
+                    kl += 0.5f32 * (v * inv_prior_var + mu * mu * inv_prior_var - 1.0f32 + ln_prior_var - std.f32.ln(v))
+                }
+            }
+            PosteriorKind.FullCovariance => {
+                let l3 = b * latent * latent
+                let trace: f32 = 0.0f32
+                for i in 0..latent {
+                    let row_dot: f32 = 0.0f32
+                    for k in 0..latent {
+                        let vi = ltri.data[l3 + i * latent + k]
+                        row_dot += vi * vi
+                    }
+                    trace += row_dot + 1e-8f32
+                }
+                trace += latent.to_f32() * cov_jitters[b]
+                let locnorm: f32 = 0.0f32
+                for l in 0..latent { locnorm += loc.data[b * latent + l] * loc.data[b * latent + l] }
+                let logdet: f32 = 0.0f32
+                for i in 0..latent { logdet += 2.0f32 * std.f32.ln(chol.data[l3 + i * latent + i]) }
+                kl = 0.5f32 * (trace * inv_prior_var + locnorm * inv_prior_var - latent.to_f32() + latent.to_f32() * ln_prior_var - logdet)
+            }
+        }
+        kl_b[b] = kl
+    }
+
+    let dec = m.decode_core(z, record)
+    let dec_out = dec.raw_nhwc
+    let out_ch = c * likelihood_multiplier(config)
+    let probs = if config.likelihood == LikelihoodKind.Bernoulli && record {
+        Tensor.zeros(Shape.of5(batch, s_count, h, w, out_ch))
+    } else {
+        empty_tensor()
+    }
+    assert dec_out.shape.ndim == 5u64
+    assert dec_out.shape.dims[0] == batch && dec_out.shape.dims[1] == s_count
+    assert dec_out.shape.dims[2] == h && dec_out.shape.dims[3] == w && dec_out.shape.dims[4] == out_ch
+
+    // Likelihood and ELBO metrics.
+    let ll_b: Vec<f32> = Vec.filled<f32>(batch, 0.0f32)
+    let llw_b: Vec<f32> = Vec.filled<f32>(batch, 0.0f32)
+    let sq_sum: f32 = 0.0f32
+    let noise_std: f32 = if config.likelihood == LikelihoodKind.Gaussian { std.f32.exp(m.noise_log_std) } else { 0.0f32 }
+    let inv_s = 1.0f32 / s_count.to_f32()
+    for b in 0..batch {
+        for s in 0..s_count {
+            for hi in 0..h {
+                for wi in 0..w {
+                    for ci in 0..c {
+                        let xv = x.data[((b * h + hi) * w + wi) * c + ci]
+                        let dbase = (((b * s_count + s) * h + hi) * w + wi) * out_ch
+                        match config.likelihood {
+                            LikelihoodKind.Gaussian => {
+                                match config.noise {
+                                    NoiseKind.Homoscedastic => {
+                                        let loc_raw = dec_out.data[dbase + ci]
+                                        let mu = apply_act(config.likelihood_activation, loc_raw)
+                                        let sc = noise_std
+                                        let inv = 1.0f32 / sc
+                                        let diff = xv - mu
+                                        let zz = diff * inv
+                                        let logp = -0.5f32 * zz * zz - std.f32.ln(sc) - LN_SQRT_2PI
+                                        let var = sc * sc
+                                        let wgt = if beta_nll { std.f32.pow(var, beta) } else { 1.0f32 }
+                                        ll_b[b] += logp
+                                        llw_b[b] += logp * wgt
+                                        sq_sum += diff * diff
+                                    }
+                                    NoiseKind.PixelwiseHeteroscedastic | NoiseKind.ImagewiseHeteroscedastic => {
+                                        let loc_raw = dec_out.data[dbase + ci]
+                                        let mu = apply_act(config.likelihood_activation, loc_raw)
+                                        let ls_idx = match config.noise {
+                                            NoiseKind.ImagewiseHeteroscedastic => (((b * s_count + s) * h + 0u64) * w + 0u64) * out_ch + c + ci,
+                                            NoiseKind.PixelwiseHeteroscedastic => dbase + c + ci,
+                                            NoiseKind.Homoscedastic => dbase + ci,
+                                        }
+                                        let log_std = dec_out.data[ls_idx]
+                                        let sc = std.f32.exp(log_std)
+                                        let inv = 1.0f32 / sc
+                                        let diff = xv - mu
+                                        let zz = diff * inv
+                                        let logp = -0.5f32 * zz * zz - std.f32.ln(sc) - LN_SQRT_2PI
+                                        let var = sc * sc
+                                        let wgt = if beta_nll { std.f32.pow(var, beta) } else { 1.0f32 }
+                                        ll_b[b] += logp
+                                        llw_b[b] += logp * wgt
+                                        sq_sum += diff * diff
+                                    }
+                                }
+                            }
+                            LikelihoodKind.Bernoulli => {
+                                let logit = dec_out.data[dbase + ci]
+                                let neg_abs = if logit >= 0.0f32 { -logit } else { logit }
+                                let e = std.f32.exp(neg_abs)
+                                let p = if logit >= 0.0f32 { 1.0f32 / (1.0f32 + e) } else { e / (1.0f32 + e) }
+                                let soft = std.f32.ln(1.0f32 + e) + if logit > 0.0f32 { logit } else { 0.0f32 }
+                                if record { probs.data[dbase + ci] = p }
+                                let logp = xv * logit - soft
+                                let var = p * (1.0f32 - p)
+                                let wgt = if beta_nll { std.f32.pow(var, beta) } else { 1.0f32 }
+                                ll_b[b] += logp
+                                llw_b[b] += logp * wgt
+                                let diff = p - xv
+                                sq_sum += diff * diff
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ll_b[b] *= inv_s
+        llw_b[b] *= inv_s
+    }
+
+    let elbo_per_sample: Vec<f32> = Vec.filled<f32>(batch, 0.0f32)
+    let elbo_sum: f32 = 0.0f32
+    let ll_sum: f32 = 0.0f32
+    let kl_sum: f32 = 0.0f32
+    for b in 0..batch {
+        elbo_per_sample[b] = llw_b[b] - kl_b[b]
+        elbo_sum += elbo_per_sample[b]
+        ll_sum += ll_b[b]
+        kl_sum += kl_b[b]
+    }
+    let batch_scale = elbo_batch_scale(config, batch)
+    let element_count = batch * s_count * h * w * c
+    let rmse = std.f32.sqrt(sq_sum / element_count.to_f32())
+    let has_noise = config.likelihood == LikelihoodKind.Gaussian && config.noise == NoiseKind.Homoscedastic
+    let metrics = Metrics {
+        elbo: elbo_sum * batch_scale,
+        ll: ll_sum * batch_scale,
+        kl: kl_sum * batch_scale,
+        rmse,
+        noise: if has_noise { noise_std } else { 0.0f32 },
+        has_noise,
+        beta_nll,
+    }
+
+    let cache = ElboCache {
+        eps,
+        enc_cache: enc.cache,
+        dec_cache: dec.cache,
+        dec_out,
+        probs,
+        loc,
+        std: diag_std,
+        var: diag_var,
+        exp_logvar: diag_exp,
+        ltri,
+        chol,
+        batch,
+        num_samples: s_count,
+        beta_nll,
+        beta,
+    }
+    ElboResult {
+        z,
+        elbo_per_sample,
+        metrics,
+        cache,
+    }
+}
+
+priv fn l3_dummy() -> u64 {
+    0u64
+}
+
+/// Attempts a lower-triangular Cholesky factorization of `cov + jitter*I` into `out`; returns
+/// false instead of trapping when a pivot is non-positive or non-finite.
+priv fn chol_try(cov: [f32], n: u64, mut out: [f32], jitter: f32) -> bool {
+    for i in 0..n {
+        for j in 0..i + 1u64 {
+            let acc0: f32 = cov[i * n + j]
+            let acc: f32 = if i == j { acc0 + jitter } else { acc0 }
+            let sum: f32 = acc
+            for k in 0..j {
+                sum -= out[i * n + k] * out[j * n + k]
+            }
+            if i == j {
+                if !(sum > 0.0f32) || !sum.is_finite() { return false }
+                out[i * n + j] = std.f32.sqrt(sum)
+            } else {
+                let d = out[j * n + j]
+                if !(d > 0.0f32) || !d.is_finite() { return false }
+                out[i * n + j] = sum / d
+            }
+        }
+    }
+    true
+}
+
+/// ELBO forward with fresh standard-normal reparameterization noise from `rng`.
+pub fn Model.elbo_forward(
+    mut m: Model,
+    x: Tensor,
+    num_samples: u64,
+    beta_nll: bool,
+    beta: f32,
+    mut rng: std.rand.Rng,
+) -> ElboResult needs { std.tasks.Tasks, blas.Blas } {
+    let batch = x.shape.dims[0]
+    let latent = m.config.latent_dim
+    let eps = Tensor.zeros(Shape.of3(batch, num_samples, latent))
+    for elem in mut eps.data { elem = rng.normal_f32() }
+    m.elbo_forward_eps(x, num_samples, beta_nll, beta, move eps)
+}
+
+/// Accumulates gradients of the configured negative ELBO reduction into `m` from a forward
+/// [[ElboResult]]. Callers zero gradients with [[Model.zero_grad]] before a batch.
+pub fn Model.elbo_backward(mut m: Model, x: Tensor, res: ElboResult) needs { std.tasks.Tasks, blas.Blas } {
+    assert m.grad_enabled
+    let config = m.config
+    let batch = res.cache.batch
+    let s_count = res.cache.num_samples
+    let latent = config.latent_dim
+    let h = config.image_h
+    let w = config.image_w
+    let c = config.channels
+    let out_ch = c * likelihood_multiplier(config)
+    let prior_var = config.prior_std * config.prior_std
+    let inv_prior_var = 1.0f32 / prior_var
+    let batch_scale = elbo_batch_scale(config, batch)
+    let inv_s = 1.0f32 / s_count.to_f32()
+    let loss_scale = -batch_scale * inv_s
+    let noise_std: f32 = if config.likelihood == LikelihoodKind.Gaussian { std.f32.exp(m.noise_log_std) } else { 0.0f32 }
+    let d_noise: f32 = 0.0f32
+
+    let d_dec_out = Tensor.zeros(Shape.of5(batch, s_count, h, w, out_ch))
+    let beta_nll = res.cache.beta_nll
+    let beta = res.cache.beta
+    let dec_out = res.cache.dec_out
+    for b in 0..batch {
+        for s in 0..s_count {
+            for hi in 0..h {
+                for wi in 0..w {
+                    for ci in 0..c {
+                        let xv = x.data[((b * h + hi) * w + wi) * c + ci]
+                        let dbase = (((b * s_count + s) * h + hi) * w + wi) * out_ch
+                        match config.likelihood {
+                            LikelihoodKind.Gaussian => {
+                                match config.noise {
+                                    NoiseKind.Homoscedastic => {
+                                        let loc_raw = dec_out.data[dbase + ci]
+                                        let mu = apply_act(config.likelihood_activation, loc_raw)
+                                        let sc = noise_std
+                                        let inv = 1.0f32 / sc
+                                        let diff = xv - mu
+                                        let zz = diff * inv
+                                        let var = sc * sc
+                                        let wgt = if beta_nll { std.f32.pow(var, beta) } else { 1.0f32 }
+                                        let dlogp = loss_scale * wgt
+                                        let d_mu = dlogp * diff * inv * inv
+                                        let d_loc_raw = d_mu * d_apply_act(config.likelihood_activation, loc_raw, mu)
+                                        d_dec_out.data[dbase + ci] = d_loc_raw
+                                        d_noise += dlogp * (zz * zz - 1.0f32)
+                                    }
+                                    NoiseKind.PixelwiseHeteroscedastic | NoiseKind.ImagewiseHeteroscedastic => {
+                                        let loc_raw = dec_out.data[dbase + ci]
+                                        let mu = apply_act(config.likelihood_activation, loc_raw)
+                                        let ls_idx = match config.noise {
+                                            NoiseKind.ImagewiseHeteroscedastic => (((b * s_count + s) * h + 0u64) * w + 0u64) * out_ch + c + ci,
+                                            NoiseKind.PixelwiseHeteroscedastic => dbase + c + ci,
+                                            NoiseKind.Homoscedastic => dbase + ci,
+                                        }
+                                        let log_std = dec_out.data[ls_idx]
+                                        let sc = std.f32.exp(log_std)
+                                        let inv = 1.0f32 / sc
+                                        let diff = xv - mu
+                                        let zz = diff * inv
+                                        let var = sc * sc
+                                        let wgt = if beta_nll { std.f32.pow(var, beta) } else { 1.0f32 }
+                                        let dlogp = loss_scale * wgt
+                                        let d_mu = dlogp * diff * inv * inv
+                                        let d_loc_raw = d_mu * d_apply_act(config.likelihood_activation, loc_raw, mu)
+                                        d_dec_out.data[dbase + ci] = d_loc_raw
+                                        d_dec_out.data[ls_idx] += dlogp * (zz * zz - 1.0f32)
+                                    }
+                                }
+                            }
+                            LikelihoodKind.Bernoulli => {
+                                let p = res.cache.probs.data[dbase + ci]
+                                let var = p * (1.0f32 - p)
+                                let wgt = if beta_nll { std.f32.pow(var, beta) } else { 1.0f32 }
+                                let dlogp = loss_scale * wgt
+                                d_dec_out.data[dbase + ci] = dlogp * (xv - p)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Decoder backward: NHWC raw output gradient -> net output layout -> dz [B,S,L].
+    let d_net_out: Tensor = match config.dec_arch {
+        Arch.Mlp => d_dec_out.reshape(Shape.of2(batch * s_count, h * w * out_ch)),
+        Arch.Cnn => {
+            let nhwc = d_dec_out.reshape(Shape.of4(batch * s_count, h, w, out_ch))
+            nhwc_to_nchw(nhwc)
+        }
+    }
+    let dz_flat = Net.backward(mut m.decoder, move d_net_out, res.cache.dec_cache)
+    let dz = dz_flat.reshape(Shape.of3(batch, s_count, latent))
+
+    // Posterior backward -> encoder output gradient [B, enc_dim].
+    let enc_dim = latent * posterior_multiplier(config)
+    let d_enc = Tensor.zeros(Shape.of2(batch, enc_dim))
+    let eps = res.cache.eps
+    let loc = res.cache.loc
+    match config.posterior {
+        PosteriorKind.Diagonal => {
+            let var = res.cache.var
+            let sd = res.cache.std
+            let exp_lv = res.cache.exp_logvar
+            for b in 0..batch {
+                for l in 0..latent {
+                    let idx = b * latent + l
+                    let sum_dz: f32 = 0.0f32
+                    let sum_dz_eps: f32 = 0.0f32
+                    for s in 0..s_count {
+                        let i = (b * s_count + s) * latent + l
+                        let g = dz.data[i]
+                        sum_dz += g
+                        sum_dz_eps += g * eps.data[i]
+                    }
+                    let dloc = sum_dz + batch_scale * loc.data[idx] * inv_prior_var
+                    let dvar_sample = sum_dz_eps * 0.5f32 / sd.data[idx]
+                    let dvar_kl = batch_scale * 0.5f32 * (inv_prior_var - 1.0f32 / var.data[idx])
+                    let dvar = dvar_sample + dvar_kl
+                    let dlv = dvar * exp_lv.data[idx]
+                    d_enc.data[b * enc_dim + l] = dloc
+                    d_enc.data[b * enc_dim + latent + l] = dlv
+                }
+            }
+        }
+        PosteriorKind.FullCovariance => {
+            let ltri = res.cache.ltri
+            let chol = res.cache.chol
+            let l2 = latent * latent
+            for b in 0..batch {
+                let l3 = b * l2
+                // invC = inverse of lower-triangular chol (LxL).
+                let invc: Vec<f32> = Vec.filled<f32>(l2, 0.0f32)
+                for i in 0..latent {
+                    for j in 0..i + 1u64 {
+                        if i == j {
+                            invc[i * latent + j] = 1.0f32 / chol.data[l3 + i * latent + j]
+                        } else {
+                            let acc: f32 = 0.0f32
+                            for k in j..i {
+                                acc += chol.data[l3 + i * latent + k] * invc[k * latent + j]
+                            }
+                            invc[i * latent + j] = -acc / chol.data[l3 + i * latent + i]
+                        }
+                    }
+                }
+                // cov_inv = invC^T * invC.
+                let cov_inv: Vec<f32> = Vec.filled<f32>(l2, 0.0f32)
+                for i in 0..latent {
+                    for j in 0..latent {
+                        let acc: f32 = 0.0f32
+                        for k in 0..latent {
+                            acc += invc[k * latent + i] * invc[k * latent + j]
+                        }
+                        cov_inv[i * latent + j] = acc
+                    }
+                }
+                // Sample VJP: solve tril(2 S L) = G for symmetric S, where
+                // G[i,j] = sum_s dz[b,s,i] * eps[b,s,j] on the lower triangle.
+                let s_mat: Vec<f32> = Vec.filled<f32>(l2, 0.0f32)
+                let ii: u64 = latent
+                while ii > 0u64 {
+                    ii -= 1u64
+                    let bvec: Vec<f32> = Vec.filled<f32>(ii + 1u64, 0.0f32)
+                    for j in 0..ii + 1u64 {
+                        let gij: f32 = 0.0f32
+                        for s in 0..s_count {
+                            gij += dz.data[(b * s_count + s) * latent + ii] * eps.data[(b * s_count + s) * latent + j]
+                        }
+                        let val: f32 = gij * 0.5f32
+                        for k in ii + 1u64..latent {
+                            val -= s_mat[ii * latent + k] * chol.data[l3 + k * latent + j]
+                        }
+                        bvec[j] = val
+                    }
+                    let xvec: Vec<f32> = Vec.filled<f32>(ii + 1u64, 0.0f32)
+                    let kk: u64 = ii + 1u64
+                    while kk > 0u64 {
+                        kk -= 1u64
+                        let val: f32 = bvec[kk]
+                        for mid in kk + 1u64..ii + 1u64 {
+                            val -= chol.data[l3 + mid * latent + kk] * xvec[mid]
+                        }
+                        xvec[kk] = val / chol.data[l3 + kk * latent + kk]
+                    }
+                    for k in 0..ii + 1u64 {
+                        s_mat[ii * latent + k] = xvec[k]
+                        s_mat[k * latent + ii] = xvec[k]
+                    }
+                }
+                // Add KL covariance gradient: 0.5/B * (I/s^2 - cov^{-1}).
+                for i in 0..latent {
+                    for j in 0..latent {
+                        let id = if i == j { inv_prior_var } else { 0.0f32 }
+                        s_mat[i * latent + j] += batch_scale * 0.5f32 * (id - cov_inv[i * latent + j])
+                    }
+                }
+                // Gradient wrt L (upper triangular) is 2 S L; only upper entries reach L_prime.
+                for i in 0..latent {
+                    let dloc = sum_dz_at(dz, b, s_count, latent, i) + batch_scale * loc.data[b * latent + i] * inv_prior_var
+                    d_enc.data[b * enc_dim + i] = dloc
+                    for j in 0..latent {
+                        if i <= j {
+                            let acc: f32 = 0.0f32
+                            for k in 0..latent {
+                                acc += s_mat[i * latent + k] * ltri.data[l3 + k * latent + j]
+                            }
+                            d_enc.data[b * enc_dim + latent + i * latent + j] = 2.0f32 * acc
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Encoder backward accumulates parameter gradients.
+    let d_net_in: Tensor = match config.enc_arch {
+        Arch.Mlp => d_enc,
+        Arch.Cnn => d_enc.reshape(Shape.of4(batch, enc_dim, 1u64, 1u64)),
+    }
+    Net.backward_without_input(mut m.encoder, move d_net_in, res.cache.enc_cache)
+
+    if config.likelihood == LikelihoodKind.Gaussian && config.noise == NoiseKind.Homoscedastic && config.train_noise {
+        m.g_noise_log_std += d_noise
+    }
+}
+
+priv fn sum_dz_at(dz: Tensor, b: u64, s_count: u64, latent: u64, l: u64) -> f32 {
+    let acc: f32 = 0.0f32
+    for s in 0..s_count {
+        acc += dz.data[(b * s_count + s) * latent + l]
+    }
+    acc
+}
+
+/// Decoder likelihood outputs for latent samples `z` `[B, S, latent_dim]`; mirrors the return
+/// value of `VAE.generate(z)` with fields `mean` (`loc`/`probs`), `scale`, and `logits`.
+pub struct Generated {
+    pub mean: Tensor,
+    pub scale: Tensor,
+    pub logits: Tensor,
+}
+
+pub fn Model.generate(mut m: Model, z: Tensor) -> Generated needs { std.tasks.Tasks, blas.Blas } {
+    let config = m.config
+    // Match `VAE.generate`: unsqueeze leading dimensions until z is [B, S, latent_dim].
+    let zz: Tensor = match z.shape.ndim {
+        1u64 => Tensor { data: z.data.clone(), shape: Shape.of3(1u64, 1u64, z.shape.dims[0]) },
+        2u64 => Tensor { data: z.data.clone(), shape: Shape.of3(1u64, z.shape.dims[0], z.shape.dims[1]) },
+        3u64 => Tensor { data: z.data.clone(), shape: z.shape },
+        _ => { assert false; empty_tensor() },
+    }
+    let dec = m.decode_core(zz, false)
+    let raw = dec.raw_nhwc
+    let batch = zz.shape.dims[0]
+    let s_count = zz.shape.dims[1]
+    let h = config.image_h
+    let w = config.image_w
+    let c = config.channels
+    let out_ch = c * likelihood_multiplier(config)
+    let mean = Tensor.zeros(Shape.of5(batch, s_count, h, w, c))
+    let scale = Tensor.zeros(Shape.of5(batch, s_count, h, w, c))
+    let logits = empty_tensor()
+    match config.likelihood {
+        LikelihoodKind.Gaussian => {
+            let noise_std: f32 = std.f32.exp(m.noise_log_std)
+            for b in 0..batch {
+                for s in 0..s_count {
+                    for hi in 0..h {
+                        for wi in 0..w {
+                            for ci in 0..c {
+                                let dbase = (((b * s_count + s) * h + hi) * w + wi) * out_ch
+                                let mbase = (((b * s_count + s) * h + hi) * w + wi) * c + ci
+                                let mu = apply_act(config.likelihood_activation, raw.data[dbase + ci])
+                                mean.data[mbase] = mu
+                                match config.noise {
+                                    NoiseKind.Homoscedastic => scale.data[mbase] = noise_std,
+                                    NoiseKind.PixelwiseHeteroscedastic => {
+                                        scale.data[mbase] = std.f32.exp(raw.data[dbase + c + ci])
+                                    }
+                                    NoiseKind.ImagewiseHeteroscedastic => {
+                                        let ls_idx = (((b * s_count + s) * h + 0u64) * w + 0u64) * out_ch + c + ci
+                                        scale.data[mbase] = std.f32.exp(raw.data[ls_idx])
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            logits = empty_tensor()
+        }
+        LikelihoodKind.Bernoulli => {
+            logits = raw
+            for i in 0..mean.data.len() {
+                let p = sigmoid(logits.data[i])
+                mean.data[i] = p
+                scale.data[i] = std.f32.sqrt(p * (1.0f32 - p))
+            }
+        }
+    }
+    Generated { mean, scale, logits }
+}

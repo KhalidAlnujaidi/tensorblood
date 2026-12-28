@@ -1,0 +1,348 @@
+/// Parity tests for `blas.Simd` against `blas.Ref`.
+namespace blas
+
+priv fn simd_f32_match(got: f32, want: f32, tol: f32) -> bool {
+    if got.is_nan() && want.is_nan() { return true }
+    if got.is_infinite() || want.is_infinite() { return got == want }
+    (got - want).abs() <= tol
+}
+
+priv fn simd_assert_close_f32(got: f32, want: f32, tol: f32) needs { std.r#test.Asserts } {
+    assert simd_f32_match(got, want, tol)
+}
+
+priv fn simd_assert_close_f64(got: f64, want: f64, tol: f64) needs { std.r#test.Asserts } {
+    assert (got - want).abs() <= tol
+}
+
+priv fn simd_assert_slice_close_f32(got: [f32], want: [f32], tol: f32) needs { std.r#test.Asserts } {
+    assert got.len() == want.len()
+    for i in 0u64..got.len() {
+        if !simd_f32_match(got[i], want[i], tol) {
+            assert false
+        }
+    }
+}
+
+priv fn simd_assert_slice_close_f64(got: [f64], want: [f64], tol: f64) needs { std.r#test.Asserts } {
+    assert got.len() == want.len()
+    for i in 0u64..got.len() {
+        assert (got[i] - want[i]).abs() <= tol
+    }
+}
+
+priv fn simd_fill_from_f32(v: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(v.len())
+    for i in 0u64..v.len() { out.push(v[i]) }
+    out
+}
+
+priv fn simd_fill_from_f64(v: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(v.len())
+    for i in 0u64..v.len() { out.push(v[i]) }
+    out
+}
+
+priv fn simd_pad_matrix(mut rng: std.rand.Rng, rows: u64, cols: u64, ld: u64, pad: f32, fill_random: bool) -> Vec<f32> {
+    let len = if rows == 0u64 || ld == 0u64 { 0u64 } else { rows * ld }
+    let out: Vec<f32> = Vec.filled<f32>(len, pad)
+    if fill_random {
+        for i in 0u64..rows {
+            for j in 0u64..cols {
+                out[i * ld + j] = rng.range_f32(-0.75f32, 0.75f32)
+            }
+        }
+    }
+    out
+}
+
+priv fn simd_check_sgemm(
+    trans_a: Transpose,
+    trans_b: Transpose,
+    m: u64,
+    n: u64,
+    k: u64,
+    alpha: f32,
+    a: [f32],
+    lda: u64,
+    b: [f32],
+    ldb: u64,
+    beta: f32,
+    c_init: [f32],
+    ldc: u64,
+    tol: f32,
+) needs { std.r#test.Asserts } fails { Error } {
+    let c_ref = simd_fill_from_f32(c_init)
+    let c_simd = simd_fill_from_f32(c_init)
+    let clen = c_init.len()
+    provide { Ref } {
+        Blas.sgemm(
+            trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta,
+            mut c_ref.slice_mut(0, clen), ldc,
+        )?
+    }
+    provide { Simd } {
+        Blas.sgemm(
+            trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta,
+            mut c_simd.slice_mut(0, clen), ldc,
+        )?
+    }
+    simd_assert_slice_close_f32(c_simd.view_of(), c_ref.view_of(), tol)
+}
+
+priv fn simd_check_sgemm_random_case(
+    seed: u64,
+    m: u64,
+    n: u64,
+    k: u64,
+    alpha: f32,
+    beta: f32,
+    tol: f32,
+) needs { std.r#test.Asserts } fails { Error } {
+    let ops: [Transpose; 2] = [.NoTrans, .Trans]
+    for ta in ops {
+        for tb in ops {
+            let rng: std.rand.Rng = std.rand.seeded(seed)
+            let (a_rows, a_cols) = match ta {
+                .NoTrans => (m, k),
+                .Trans => (k, m),
+            }
+            let (b_rows, b_cols) = match tb {
+                .NoTrans => (k, n),
+                .Trans => (n, k),
+            }
+            let lda = a_cols + 3u64
+            let ldb = b_cols + 2u64
+            let ldc = n + 2u64
+            let a = simd_pad_matrix(mut rng, a_rows, a_cols, lda, std.f32.NAN, true)
+            let b = simd_pad_matrix(mut rng, b_rows, b_cols, ldb, std.f32.NAN, true)
+            // C padding columns carry a sentinel so accidental writes show up as mismatches.
+            let c_init = simd_pad_matrix(mut rng, m, n, ldc, 123.0f32, false)
+            simd_check_sgemm(
+                ta, tb, m, n, k, alpha,
+                a.view_of(), lda,
+                b.view_of(), ldb,
+                beta, c_init.view_of(), ldc, tol,
+            )?
+        }
+    }
+}
+
+priv fn simd_check_sgemv(
+    trans: Transpose,
+    m: u64,
+    n: u64,
+    alpha: f32,
+    a: [f32],
+    lda: u64,
+    x: [f32],
+    incx: u64,
+    beta: f32,
+    y_init: [f32],
+    incy: u64,
+    tol: f32,
+) needs { std.r#test.Asserts } fails { Error } {
+    let y_ref = simd_fill_from_f32(y_init)
+    let y_simd = simd_fill_from_f32(y_init)
+    let ylen = y_init.len()
+    provide { Ref } {
+        Blas.sgemv(
+            trans, m, n, alpha, a, lda, x, incx, beta,
+            mut y_ref.slice_mut(0, ylen), incy,
+        )?
+    }
+    provide { Simd } {
+        Blas.sgemv(
+            trans, m, n, alpha, a, lda, x, incx, beta,
+            mut y_simd.slice_mut(0, ylen), incy,
+        )?
+    }
+    simd_assert_slice_close_f32(y_simd.view_of(), y_ref.view_of(), tol)
+}
+
+test "Simd sgemm matches Ref across transpose pairs, padded leading dims, alpha/beta, and tails" {
+    // Covers full vector tiles, row/column tails, K blocking past KC = 128, and padded lds.
+    simd_check_sgemm_random_case(101u64, 5u64, 10u64, 7u64, 1.25f32, 0.5f32, 2.0e-4f32)?
+    simd_check_sgemm_random_case(202u64, 9u64, 17u64, 19u64, -0.75f32, 1.0f32, 2.0e-4f32)?
+    simd_check_sgemm_random_case(303u64, 3u64, 8u64, 129u64, 1.0f32, 0.0f32, 4.0e-4f32)?
+    simd_check_sgemm_random_case(404u64, 12u64, 16u64, 33u64, 0.5f32, -0.25f32, 2.0e-4f32)?
+    simd_check_sgemm_random_case(505u64, 1u64, 1u64, 1u64, 2.0f32, 0.0f32, 1.0e-6f32)?
+    simd_check_sgemm_random_case(606u64, 7u64, 15u64, 130u64, 0.25f32, 0.5f32, 4.0e-4f32)?
+}
+
+test "Simd sgemm handles alpha/beta edge cases and zero dimensions like Ref" {
+    provide { Simd } {
+        let nan_a: [f32; 4] = [std.f32.NAN; 4]
+        let nan_b: [f32; 4] = [std.f32.NAN; 4]
+        let c_alpha0: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+        Blas.sgemm(.NoTrans, .NoTrans, 2u64, 2u64, 2u64, 0.0f32, nan_a, 2u64, nan_b, 2u64, 1.0f32, mut c_alpha0, 2u64)?
+        simd_assert_slice_close_f32(c_alpha0, [1.0f32, 2.0f32, 3.0f32, 4.0f32], 0.0f32)
+
+        let c_beta0: [f32; 6] = [
+            std.f32.NAN, std.f32.INFINITY, 99.0f32,
+            std.f32.NEG_INFINITY, 5.0f32, 98.0f32,
+        ]
+        Blas.sgemm(.NoTrans, .NoTrans, 2u64, 2u64, 2u64, 0.0f32, nan_a, 2u64, nan_b, 2u64, 0.0f32, mut c_beta0, 3u64)?
+        assert c_beta0[0] == 0.0f32
+        assert c_beta0[1] == 0.0f32
+        assert c_beta0[2] == 99.0f32
+        assert c_beta0[3] == 0.0f32
+        assert c_beta0[4] == 0.0f32
+        assert c_beta0[5] == 98.0f32
+
+        let c_beta_half: [f32; 4] = [2.0f32, -4.0f32, 6.0f32, 8.0f32]
+        Blas.sgemm(.NoTrans, .NoTrans, 2u64, 2u64, 2u64, 0.0f32, nan_a, 2u64, nan_b, 2u64, 0.5f32, mut c_beta_half, 2u64)?
+        simd_assert_slice_close_f32(c_beta_half, [1.0f32, -2.0f32, 3.0f32, 4.0f32], 0.0f32)
+
+        let c_k0: [f32; 4] = [std.f32.NAN, 2.0f32, std.f32.INFINITY, -4.0f32]
+        Blas.sgemm(.NoTrans, .NoTrans, 2u64, 2u64, 0u64, 7.0f32, [], 1u64, [], 2u64, 0.0f32, mut c_k0, 2u64)?
+        simd_assert_slice_close_f32(c_k0, [0.0f32, 0.0f32, 0.0f32, 0.0f32], 0.0f32)
+
+        let c_k0_scale: [f32; 4] = [2.0f32, -3.0f32, 4.0f32, 5.0f32]
+        Blas.sgemm(.NoTrans, .NoTrans, 2u64, 2u64, 0u64, 7.0f32, [], 1u64, [], 2u64, 2.0f32, mut c_k0_scale, 2u64)?
+        simd_assert_slice_close_f32(c_k0_scale, [4.0f32, -6.0f32, 8.0f32, 10.0f32], 0.0f32)
+
+        let empty32: [f32; 0] = []
+        Blas.sgemm(.NoTrans, .NoTrans, 0u64, 2u64, 2u64, 1.0f32, [], 2u64, [1.0f32; 4], 2u64, 0.0f32, mut empty32, 2u64)?
+        Blas.sgemm(.NoTrans, .NoTrans, 2u64, 0u64, 2u64, 1.0f32, [1.0f32; 4], 2u64, [], 1u64, 0.0f32, mut empty32, 1u64)?
+    }
+}
+
+test "Simd sgemv matches Ref for transposes, padded lda, strides, alpha/beta, and zero dims" {
+    let rng: std.rand.Rng = std.rand.seeded(707u64)
+    // NoTrans: A is 5 x 13 with lda = 16 and NaN padding.
+    let a_nt = simd_pad_matrix(mut rng, 5u64, 13u64, 16u64, std.f32.NAN, true)
+    let x_nt = simd_pad_matrix(mut rng, 1u64, 13u64, 13u64, 0.0f32, true)
+    let y_nt_init = simd_pad_matrix(mut rng, 1u64, 5u64, 5u64, 0.0f32, true)
+    simd_check_sgemv(
+        .NoTrans, 5u64, 13u64, 1.5f32,
+        a_nt.view_of(), 16u64,
+        x_nt.view_of(), 1u64,
+        -0.5f32, y_nt_init.view_of(), 1u64, 2.0e-4f32,
+    )?
+
+    // Trans: A stored as 13 x 5 with lda = 8 and NaN padding; x length is m = 13.
+    let a_tr = simd_pad_matrix(mut rng, 13u64, 5u64, 8u64, std.f32.NAN, true)
+    let x_tr = simd_pad_matrix(mut rng, 1u64, 13u64, 13u64, 0.0f32, true)
+    let y_tr_init = simd_pad_matrix(mut rng, 1u64, 5u64, 5u64, 0.0f32, true)
+    simd_check_sgemv(
+        .Trans, 13u64, 5u64, -1.25f32,
+        a_tr.view_of(), 8u64,
+        x_tr.view_of(), 1u64,
+        0.75f32, y_tr_init.view_of(), 1u64, 2.0e-4f32,
+    )?
+
+    // Strided vectors exercise the scalar fallback and preserve untouched gaps.
+    let a_str = simd_pad_matrix(mut rng, 4u64, 11u64, 14u64, std.f32.NAN, true)
+    let x_str = simd_pad_matrix(mut rng, 1u64, 23u64, 23u64, 0.0f32, true)
+    let y_str_init = simd_pad_matrix(mut rng, 1u64, 9u64, 9u64, 0.0f32, true)
+    simd_check_sgemv(
+        .NoTrans, 4u64, 11u64, 2.0f32,
+        a_str.view_of(), 14u64,
+        x_str.view_of(), 2u64,
+        0.25f32, y_str_init.view_of(), 2u64, 2.0e-4f32,
+    )?
+
+    // Zero dimensions and alpha == 0 still scale y by beta.
+    let a_zero: [f32; 0] = []
+    let x_zero: [f32; 0] = []
+    let y_zero_init: [f32; 3] = [2.0f32, -4.0f32, 6.0f32]
+    simd_check_sgemv(
+        .NoTrans, 0u64, 0u64, 3.0f32,
+        a_zero, 1u64,
+        x_zero, 1u64,
+        0.5f32, y_zero_init, 1u64, 0.0f32,
+    )?
+    let y_alpha0_init: [f32; 3] = [2.0f32, -4.0f32, 6.0f32]
+    simd_check_sgemv(
+        .NoTrans, 2u64, 2u64, 0.0f32,
+        [std.f32.NAN; 4], 2u64,
+        [1.0f32; 2], 1u64,
+        0.5f32, y_alpha0_init, 1u64, 0.0f32,
+    )?
+}
+
+test "Simd delegates remaining Level 1/2/3 operations with Ref parity" {
+    let x32: [f32; 5] = [1.0f32, -2.0f32, 3.0f32, 4.0f32, -5.0f32]
+    let y32: [f32; 5] = [2.0f32, 3.0f32, -1.0f32, 0.5f32, 1.5f32]
+    let dot_ref = provide { Ref } { Blas.sdot(5u64, x32, 1u64, y32, 1u64)? }
+    let dot_simd = provide { Simd } { Blas.sdot(5u64, x32, 1u64, y32, 1u64)? }
+    simd_assert_close_f32(dot_simd, dot_ref, 0.0f32)
+
+    let x64: [f64; 3] = [1.5f64, -2.5f64, 4.0f64]
+    let y64: [f64; 3] = [2.0f64, 4.0f64, -1.5f64]
+    let ddot_ref = provide { Ref } { Blas.ddot(3u64, x64, 1u64, y64, 1u64)? }
+    let ddot_simd = provide { Simd } { Blas.ddot(3u64, x64, 1u64, y64, 1u64)? }
+    simd_assert_close_f64(ddot_simd, ddot_ref, 0.0f64)
+
+    let ax_ref = simd_fill_from_f32(y32)
+    let ax_simd = simd_fill_from_f32(y32)
+    provide { Ref } { Blas.saxpy(5u64, 2.0f32, x32, 1u64, mut ax_ref.slice_mut(0, 5u64), 1u64)? }
+    provide { Simd } { Blas.saxpy(5u64, 2.0f32, x32, 1u64, mut ax_simd.slice_mut(0, 5u64), 1u64)? }
+    simd_assert_slice_close_f32(ax_simd.view_of(), ax_ref.view_of(), 0.0f32)
+
+    let dax_ref = simd_fill_from_f64(y64)
+    let dax_simd = simd_fill_from_f64(y64)
+    provide { Ref } { Blas.daxpy(3u64, -0.5f64, x64, 1u64, mut dax_ref.slice_mut(0, 3u64), 1u64)? }
+    provide { Simd } { Blas.daxpy(3u64, -0.5f64, x64, 1u64, mut dax_simd.slice_mut(0, 3u64), 1u64)? }
+    simd_assert_slice_close_f64(dax_simd.view_of(), dax_ref.view_of(), 0.0f64)
+
+    let scal_ref = simd_fill_from_f32(x32)
+    let scal_simd = simd_fill_from_f32(x32)
+    provide { Ref } { Blas.sscal(5u64, 0.25f32, mut scal_ref.slice_mut(0, 5u64), 1u64)? }
+    provide { Simd } { Blas.sscal(5u64, 0.25f32, mut scal_simd.slice_mut(0, 5u64), 1u64)? }
+    simd_assert_slice_close_f32(scal_simd.view_of(), scal_ref.view_of(), 0.0f32)
+
+    let dscal_ref = simd_fill_from_f64(x64)
+    let dscal_simd = simd_fill_from_f64(x64)
+    provide { Ref } { Blas.dscal(3u64, -2.0f64, mut dscal_ref.slice_mut(0, 3u64), 1u64)? }
+    provide { Simd } { Blas.dscal(3u64, -2.0f64, mut dscal_simd.slice_mut(0, 3u64), 1u64)? }
+    simd_assert_slice_close_f64(dscal_simd.view_of(), dscal_ref.view_of(), 0.0f64)
+
+    let nrm_ref = provide { Ref } { Blas.snrm2(5u64, x32, 1u64)? }
+    let nrm_simd = provide { Simd } { Blas.snrm2(5u64, x32, 1u64)? }
+    simd_assert_close_f32(nrm_simd, nrm_ref, 0.0f32)
+    let dnrm_ref = provide { Ref } { Blas.dnrm2(3u64, x64, 1u64)? }
+    let dnrm_simd = provide { Simd } { Blas.dnrm2(3u64, x64, 1u64)? }
+    simd_assert_close_f64(dnrm_simd, dnrm_ref, 0.0f64)
+
+    let da: [f64; 4] = [1.0f64, 2.0f64, 3.0f64, 4.0f64]
+    let db: [f64; 4] = [5.0f64, 6.0f64, 7.0f64, 8.0f64]
+    let dx: [f64; 2] = [1.5f64, -2.0f64]
+    let dy_ref = simd_fill_from_f64([1.0f64, 2.0f64])
+    let dy_simd = simd_fill_from_f64([1.0f64, 2.0f64])
+    provide { Ref } { Blas.dgemv(.NoTrans, 2u64, 2u64, 1.25f64, da, 2u64, dx, 1u64, 0.5f64, mut dy_ref.slice_mut(0, 2u64), 1u64)? }
+    provide { Simd } { Blas.dgemv(.NoTrans, 2u64, 2u64, 1.25f64, da, 2u64, dx, 1u64, 0.5f64, mut dy_simd.slice_mut(0, 2u64), 1u64)? }
+    simd_assert_slice_close_f64(dy_simd.view_of(), dy_ref.view_of(), 0.0f64)
+
+    let dc_ref = simd_fill_from_f64([std.f64.NAN; 4])
+    let dc_simd = simd_fill_from_f64([std.f64.NAN; 4])
+    provide { Ref } { Blas.dgemm(.NoTrans, .NoTrans, 2u64, 2u64, 2u64, 2.0f64, da, 2u64, db, 2u64, 0.0f64, mut dc_ref.slice_mut(0, 4u64), 2u64)? }
+    provide { Simd } { Blas.dgemm(.NoTrans, .NoTrans, 2u64, 2u64, 2u64, 2.0f64, da, 2u64, db, 2u64, 0.0f64, mut dc_simd.slice_mut(0, 4u64), 2u64)? }
+    simd_assert_slice_close_f64(dc_simd.view_of(), dc_ref.view_of(), 0.0f64)
+}
+
+test "Simd validation matches Ref and leaves output untouched on failure" {
+    provide { Simd } {
+        let y: [f32; 2] = [1.0f32, 2.0f32]
+        match (try Blas.sscal(2u64, 2.0f32, mut y, 0u64)) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e == Error.InvalidStride { inc: 0u64 },
+        }
+        let c: [f32; 4] = [7.0f32, 8.0f32, 9.0f32, 10.0f32]
+        match (try Blas.sgemm(.NoTrans, .NoTrans, 2u64, 2u64, 2u64, 1.0f32, [1.0f32; 4], 2u64, [1.0f32; 4], 2u64, 0.0f32, mut c, 1u64)) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e == Error.InvalidLeadingDim { expected: 2u64, actual: 1u64 },
+        }
+        simd_assert_slice_close_f32(c, [7.0f32, 8.0f32, 9.0f32, 10.0f32], 0.0f32)
+        match (try Blas.sgemv(.NoTrans, 2u64, 2u64, 1.0f32, [1.0f32; 4], 2u64, [1.0f32; 1], 1u64, 0.0f32, mut y, 1u64)) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e == Error.BufferTooSmall { expected: 2u64, actual: 1u64 },
+        }
+        simd_assert_slice_close_f32(y, [1.0f32, 2.0f32], 0.0f32)
+        match (try Blas.sgemm(.NoTrans, .NoTrans, std.u64.MAX, 2u64, 2u64, 1.0f32, [], 2u64, [], 2u64, 0.0f32, mut c, 2u64)) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e == Error.DimensionOverflow,
+        }
+    }
+}

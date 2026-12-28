@@ -1,0 +1,202 @@
+/// Golden parity tests for the layer forward/backward kernels against PyTorch (original module
+/// semantics, deterministic `det_value` weights and inputs).
+namespace vae;
+
+priv fn lt_mk_tensor(n: u64, start: u64, shape: Shape) -> Tensor {
+    let data: Vec<f32> = []
+    for i in 0..n { data.push(det_value(start + i)) }
+    Tensor.from_vec(move data, shape)
+}
+
+priv fn lt_check_close(actual: [f32], expected: [f32], tol: f32) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        let d = (actual[i] - expected[i]).abs()
+        if d > tol {
+            dbg(i)
+            dbg(actual[i])
+            dbg(expected[i])
+            assert d <= tol
+        }
+    }
+}
+
+test "linear forward and backward match PyTorch" {
+    provide { blas.Simd, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let l = Layer.linear(3u64, 2u64)
+    let _ = l.fill_det(0u64)
+    let x = lt_mk_tensor(6u64, 100u64, Shape.of2(2u64, 3u64))
+    let y = layer_forward(mut l, x)
+    let ey: [f32; 4] = [-0.0150365019f32, 0.0287232883f32, -0.015328818f32, 0.0283560045f32]
+    lt_check_close(y.data.view_of(), ey, 1e-4f32)
+    let dy = lt_mk_tensor(4u64, 500u64, y.shape)
+    let dx = layer_backward(mut l, x, dy)
+    let edx: [f32; 6] = [0.000521801412f32, 5.15878201e-05f32, -0.00014735572f32, 0.000486150384f32, 6.33895397e-05f32, -0.000170016661f32]
+    lt_check_close(dx.data.view_of(), edx, 1e-4f32)
+    let egw: [f32; 6] = [0.000517636538f32, -0.000241607428f32, 0.000459939241f32, 0.000101707876f32, -3.20225954e-05f32, 9.15452838e-05f32]
+    lt_check_close(l.gw.view_of(), egw, 1e-4f32)
+    let egb: [f32; 2] = [0.04296875f32, 0.00756835938f32]
+    lt_check_close(l.gb.view_of(), egb, 1e-4f32)
+    }
+}
+
+test "SIMD linear tails match a scalar reference" {
+    provide { blas.Simd, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let l = Layer.linear(19u64, 5u64)
+    let _ = l.fill_det(0u64)
+    let x = lt_mk_tensor(57u64, 100u64, Shape.of2(3u64, 19u64))
+    let dy = lt_mk_tensor(15u64, 500u64, Shape.of2(3u64, 5u64))
+    let y = layer_forward(mut l, x)
+    let ref_y = Tensor.zeros(y.shape)
+    for r in 0..3u64 {
+        for o in 0..5u64 {
+            let acc = l.b[o]
+            for k in 0..19u64 { acc += x.data[r * 19u64 + k] * l.w[o * 19u64 + k] }
+            ref_y.data[r * 5u64 + o] = acc
+        }
+    }
+    lt_check_close(y.data.view_of(), ref_y.data.view_of(), 1e-5f32)
+    let dx = layer_backward(mut l, x, dy)
+    let ref_dx = Tensor.zeros(x.shape)
+    let ref_gw = Vec.filled<f32>(95u64, 0.0f32)
+    let ref_gb = Vec.filled<f32>(5u64, 0.0f32)
+    for r in 0..3u64 {
+        for o in 0..5u64 {
+            let g = dy.data[r * 5u64 + o]
+            ref_gb[o] += g
+            for k in 0..19u64 {
+                ref_gw[o * 19u64 + k] += g * x.data[r * 19u64 + k]
+                ref_dx.data[r * 19u64 + k] += g * l.w[o * 19u64 + k]
+            }
+        }
+    }
+    lt_check_close(dx.data.view_of(), ref_dx.data.view_of(), 1e-5f32)
+    lt_check_close(l.gw.view_of(), ref_gw.view_of(), 1e-5f32)
+    lt_check_close(l.gb.view_of(), ref_gb.view_of(), 1e-5f32)
+    }
+}
+
+test "conv2d forward and backward match PyTorch" {
+    provide { blas.Simd, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let l = Layer.conv2d(2u64, 2u64, 3u64, 3u64, 2u64, 1u64)
+    let _ = l.fill_det(0u64)
+    let x = lt_mk_tensor(40u64, 100u64, Shape.of4(1u64, 2u64, 5u64, 4u64))
+    let y = layer_forward(mut l, x)
+    let ey: [f32; 12] = [-0.0233591273f32, -0.0235749744f32, -0.0208958536f32, -0.0234490223f32, -0.0226579029f32, -0.0223021172f32, 0.0213688742f32, 0.0215224009f32, 0.0196630582f32, 0.021118328f32, 0.0209456962f32, 0.0200877301f32]
+    lt_check_close(y.data.view_of(), ey, 1e-4f32)
+    let dy = lt_mk_tensor(12u64, 500u64, y.shape)
+    let dx = layer_backward(mut l, x, dy)
+    let edx: [f32; 40] = [-0.000211576f32, 0.000824849121f32, -0.000228618272f32, 0.00041253306f32, 0.000905108638f32, -0.000802973285f32, -0.000209454447f32, -0.000357325189f32, -0.00018454995f32, 0.000750570558f32, -0.000201777555f32, 0.00035922043f32, 0.000702947378f32, -0.000311808661f32, -0.000238166191f32, -0.000336118042f32, 0.000316237099f32, -0.000326728448f32, -0.000174751505f32, 0.000305594876f32, -0.000187743455f32, -0.000378889032f32, -0.000103207305f32, 0.000265997835f32, -0.000410834327f32, -5.71031123e-05f32, -0.000241246074f32, -0.000822308473f32, -0.000171368942f32, -0.00039239414f32, -8.68979841e-05f32, 0.000284110196f32, -0.000685218722f32, 0.00029380247f32, -0.000209143385f32, -0.000785234384f32, 0.000185849145f32, 0.000536755659f32, -7.05234706e-05f32, 0.000301789492f32]
+    lt_check_close(dx.data.view_of(), edx, 1e-4f32)
+    let egw: [f32; 36] = [4.2565167e-05f32, -0.000455124304f32, -0.000249821693f32, 6.92848116e-05f32, 0.000122623518f32, 0.000868933275f32, 7.3954463e-05f32, -0.000273736194f32, 0.000565931201f32, 1.40760094e-05f32, -0.000382917002f32, 0.000128667802f32, -6.00982457e-05f32, 0.000840255991f32, -0.000156838447f32, 1.72313303e-05f32, 5.47673553e-05f32, -8.58530402e-05f32, 0.000579063781f32, -0.000167307444f32, -6.0275197e-05f32, 0.000404233113f32, 0.000668582506f32, 7.05253333e-05f32, 0.000611139461f32, -0.000196193345f32, -1.08936802e-05f32, 6.82286918e-05f32, -7.07004219e-05f32, -0.000922548585f32, -0.00068049971f32, 0.000670460984f32, 0.00129856635f32, 7.12303445e-05f32, -6.42761588e-05f32, -0.000965544954f32]
+    lt_check_close(l.gw.view_of(), egw, 1e-4f32)
+    let egb: [f32; 2] = [0.0377197266f32, 0.0263671875f32]
+    lt_check_close(l.gb.view_of(), egb, 1e-4f32)
+    }
+}
+
+test "convtranspose2d forward and backward match PyTorch" {
+    provide { blas.Simd, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let l = Layer.conv_transpose2d(2u64, 3u64, 3u64, 3u64, 2u64, 1u64)
+    let _ = l.fill_det(0u64)
+    let x = lt_mk_tensor(12u64, 100u64, Shape.of4(1u64, 2u64, 3u64, 2u64))
+    let y = layer_forward(mut l, x)
+    let ey: [f32; 45] = [-0.0149390381f32, -0.0138652269f32, -0.0147857852f32, -0.0139297945f32, -0.0148856053f32, -0.0147024561f32, -0.0149174836f32, -0.0139498385f32, -0.014763806f32, -0.0141436541f32, -0.0143795013f32, -0.0147422021f32, -0.0144223422f32, -0.0150368484f32, -0.0147422515f32, 0.00140527077f32, 0.00129900407f32, 0.00165889785f32, 0.00112196151f32, 0.00169174373f32, 0.0016302634f32, 0.00141633488f32, 0.00127512496f32, 0.00167026743f32, 0.000836038962f32, 0.00202140212f32, 0.00165323727f32, 0.00176794827f32, 0.00219277851f32, 0.00168133155f32, -0.016277384f32, -0.0155413058f32, -0.0159225985f32, -0.017125342f32, -0.0164691545f32, -0.0149405664f32, -0.0162768923f32, -0.0156320594f32, -0.0159219205f32, -0.0176121369f32, -0.0161965154f32, -0.0149845071f32, -0.0160699282f32, -0.0160720386f32, -0.0159214288f32]
+    lt_check_close(y.data.view_of(), ey, 1e-4f32)
+    let dy = lt_mk_tensor(45u64, 500u64, y.shape)
+    let dx = layer_backward(mut l, x, dy)
+    let edx: [f32; 12] = [-0.00172310695f32, -0.000880197622f32, 0.00204718113f32, 0.000541408546f32, 0.0017314665f32, 0.00125917885f32, -0.00104871206f32, -0.00108389091f32, 0.00116648991f32, 0.00164974108f32, 0.00118017942f32, 0.0019009253f32]
+    lt_check_close(dx.data.view_of(), edx, 1e-4f32)
+    let egw: [f32; 54] = [-4.89996746e-05f32, -0.000315066427f32, -2.7641654e-06f32, 9.78531316e-05f32, 8.63792375e-05f32, 0.000280526467f32, -9.40700993e-05f32, 0.000647625886f32, -0.000681866892f32, -2.5450252e-05f32, 0.00077818986f32, -0.000420838594f32, 6.68922439e-05f32, 0.000330241397f32, 0.000803296454f32, -3.45455483e-05f32, 0.000559120439f32, -0.000148071907f32, 4.19653952e-06f32, 4.7268346e-05f32, 0.000642743893f32, -0.000108514912f32, 0.000268065371f32, -0.00102050509f32, -1.38720497e-05f32, -0.000232768245f32, -0.000257318839f32, -0.000812700018f32, 6.83944672e-05f32, 0.000629061833f32, 0.00136774592f32, 3.08956951e-05f32, -0.00102966186f32, -0.000857325271f32, 0.000143975951f32, 0.000583867542f32, -0.000173421577f32, 0.000110539608f32, 0.000105565414f32, 0.000545738265f32, -0.00025944598f32, -0.000357820652f32, -0.000182067975f32, 0.000165531412f32, 9.71714035e-05f32, -0.000311382115f32, 0.00051381439f32, 0.000284942798f32, -0.000580972061f32, 0.000405607745f32, 0.000311837532f32, -0.000329822302f32, 0.000513031147f32, 0.000265711918f32]
+    lt_check_close(l.gw.view_of(), egw, 1e-4f32)
+    let egb: [f32; 3] = [0.100189209f32, -0.00485229492f32, -0.0828857422f32]
+    lt_check_close(l.gb.view_of(), egb, 1e-4f32)
+    }
+}
+
+test "adaptive average pool matches PyTorch" {
+    provide { blas.Simd, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let l = Layer.adaptive_avg_pool()
+    let _ = l.fill_det(0u64)
+    let x = lt_mk_tensor(24u64, 100u64, Shape.of4(1u64, 2u64, 3u64, 4u64))
+    let y = layer_forward(mut l, x)
+    let ey: [f32; 2] = [0.00446573878f32, 0.008031209f32]
+    lt_check_close(y.data.view_of(), ey, 1e-4f32)
+    let dy = lt_mk_tensor(2u64, 500u64, y.shape)
+    let dx = layer_backward(mut l, x, dy)
+    let edx: [f32; 24] = [0.00184631348f32, 0.00184631348f32, 0.00184631348f32, 0.00184631348f32, 0.00184631348f32, 0.00184631348f32, 0.00184631348f32, 0.00184631348f32, 0.00184631348f32, 0.00184631348f32, 0.00184631348f32, 0.00184631348f32, 0.00037129721f32, 0.00037129721f32, 0.00037129721f32, 0.00037129721f32, 0.00037129721f32, 0.00037129721f32, 0.00037129721f32, 0.00037129721f32, 0.00037129721f32, 0.00037129721f32, 0.00037129721f32, 0.00037129721f32]
+    lt_check_close(dx.data.view_of(), edx, 1e-4f32)
+    }
+}
+
+test "nearest upsample matches PyTorch" {
+    provide { blas.Simd, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let l = Layer.upsample(5u64, 7u64)
+    let _ = l.fill_det(0u64)
+    let x = lt_mk_tensor(24u64, 100u64, Shape.of4(1u64, 2u64, 3u64, 4u64))
+    let y = layer_forward(mut l, x)
+    let ey: [f32; 70] = [0.021270752f32, 0.021270752f32, 0.00360107422f32, 0.00360107422f32, 0.0199279785f32, 0.0199279785f32, 0.0022277832f32, 0.021270752f32, 0.021270752f32, 0.00360107422f32, 0.00360107422f32, 0.0199279785f32, 0.0199279785f32, 0.0022277832f32, -0.0154418945f32, -0.0154418945f32, 0.000885009766f32, 0.000885009766f32, -0.0168151855f32, -0.0168151855f32, 0.026550293f32, -0.0154418945f32, -0.0154418945f32, 0.000885009766f32, 0.000885009766f32, -0.0168151855f32, -0.0168151855f32, 0.026550293f32, -0.018157959f32, -0.018157959f32, 0.0252075195f32, 0.0252075195f32, -0.01953125f32, -0.01953125f32, 0.0238647461f32, 0.00616455078f32, 0.00616455078f32, 0.0224914551f32, 0.0224914551f32, 0.00482177734f32, 0.00482177734f32, -0.012878418f32, 0.00616455078f32, 0.00616455078f32, 0.0224914551f32, 0.0224914551f32, 0.00482177734f32, 0.00482177734f32, -0.012878418f32, 0.00344848633f32, 0.00344848633f32, -0.014251709f32, -0.014251709f32, 0.0291442871f32, 0.0291442871f32, -0.0155944824f32, 0.00344848633f32, 0.00344848633f32, -0.014251709f32, -0.014251709f32, 0.0291442871f32, 0.0291442871f32, -0.0155944824f32, 0.0277709961f32, 0.0277709961f32, 0.0101013184f32, 0.0101013184f32, 0.0264282227f32, 0.0264282227f32, 0.00872802734f32]
+    lt_check_close(y.data.view_of(), ey, 1e-4f32)
+    let dy = lt_mk_tensor(70u64, 500u64, y.shape)
+    let dx = layer_backward(mut l, x, dy)
+    let edx: [f32; 24] = [0.0367431641f32, 0.0313720703f32, 0.018951416f32, 0.00744628906f32, 0.0319519043f32, -0.00750732422f32, 0.0141296387f32, 0.00152587891f32, -0.039276123f32, -0.0149536133f32, 0.00939941406f32, 0.0121765137f32, -0.0398254395f32, -0.0182495117f32, -0.0576782227f32, 0.0131530762f32, -0.0176391602f32, 0.00396728516f32, 0.0255737305f32, 0.00726318359f32, 0.0275268555f32, 0.024810791f32, -0.011932373f32, -0.0154724121f32]
+    lt_check_close(dx.data.view_of(), edx, 1e-4f32)
+    }
+}
+
+test "relu matches PyTorch" {
+    provide { blas.Simd, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let l = Layer.relu()
+    let _ = l.fill_det(0u64)
+    let x = lt_mk_tensor(6u64, 100u64, Shape.of2(2u64, 3u64))
+    let y = layer_forward(mut l, x)
+    let ey: [f32; 6] = [0.021270752f32, 0.00360107422f32, 0.0199279785f32, 0.0022277832f32, 0f32, 0.000885009766f32]
+    lt_check_close(y.data.view_of(), ey, 1e-4f32)
+    let dy = lt_mk_tensor(6u64, 500u64, y.shape)
+    let dx = layer_backward(mut l, x, dy)
+    let edx: [f32; 6] = [0.0221557617f32, 0.00445556641f32, 0.0208129883f32, 0.00311279297f32, 0f32, 0.00177001953f32]
+    lt_check_close(dx.data.view_of(), edx, 1e-4f32)
+    }
+}
+
+test "leaky relu matches PyTorch including zero input" {
+    provide { blas.Simd, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let l = Layer.fused_linear(1u64, 1u64, HiddenActivation.LeakyRelu { negative_slope: 0.2f32 })
+    l.w[0u64] = 1.0f32
+    let x = Tensor.from_vec([-2.0f32, 0.0f32, 2.0f32], Shape.of2(3u64, 1u64))
+    let y = layer_forward(mut l, x)
+    let ey: [f32; 3] = [-0.4f32, 0.0f32, 2.0f32]
+    lt_check_close(y.data.view_of(), ey, 1e-6f32)
+    let dy = Tensor.from_vec([1.0f32, 1.0f32, 1.0f32], y.shape)
+    let dx = layer_backward(mut l, x, dy)
+    let edx: [f32; 3] = [0.2f32, 0.2f32, 1.0f32]
+    lt_check_close(dx.data.view_of(), edx, 1e-6f32)
+    }
+}
+
+test "CBLAS linear backend matches pure through forward, overwrite, and accumulate" {
+    provide { blas.cblas.Sys, blas.cblas.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let lp = Layer.linear(19u64, 5u64)
+        let _ = lp.fill_det(0u64)
+        let lc = Layer.linear(19u64, 5u64)
+        let _ = lc.fill_det(0u64)
+        lc.set_gemm_backend(GemmBackend.Cblas)
+        let x = lt_mk_tensor(57u64, 100u64, Shape.of2(3u64, 19u64))
+        let dy = lt_mk_tensor(15u64, 500u64, Shape.of2(3u64, 5u64))
+        let yp = layer_forward(mut lp, x)
+        let yc = layer_forward(mut lc, x)
+        lt_check_close(yc.data.view_of(), yp.data.view_of(), 1e-4f32)
+        let dxp = layer_backward(mut lp, x, dy)
+        let dxc = layer_backward(mut lc, x, dy)
+        lt_check_close(dxc.data.view_of(), dxp.data.view_of(), 1e-4f32)
+        lt_check_close(lc.gw.view_of(), lp.gw.view_of(), 1e-4f32)
+        lt_check_close(lc.gb.view_of(), lp.gb.view_of(), 1e-4f32)
+        lp.zero_grad_lazy()
+        lc.zero_grad_lazy()
+        let dxp2 = layer_backward(mut lp, x, dy)
+        let dxc2 = layer_backward(mut lc, x, dy)
+        lt_check_close(dxc2.data.view_of(), dxp2.data.view_of(), 1e-4f32)
+        lt_check_close(lc.gw.view_of(), lp.gw.view_of(), 1e-4f32)
+        lt_check_close(lc.gb.view_of(), lp.gb.view_of(), 1e-4f32)
+    }
+}

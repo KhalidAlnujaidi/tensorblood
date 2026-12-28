@@ -1,0 +1,16 @@
+/// `bench/attn`: standalone CPU-only Multi-Head Self-Attention forward/backward benchmark.
+/// Pure Blood uses the portable packed `f32x8` GEMM path with zero FFI; opt-in
+/// `ATTN_BACKEND=cblas` routes GEMMs through the canonical `blas.cblas` provider
+/// (`allow_ffi: true`, trusted native Accelerate/OpenBLAS, not sandboxed).
+Package {
+    name: "attn"
+    src: "."
+    entry: "attn.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "vae", caps: [.Env, .Fs, .Scheduler, .Stdio] },
+        Dep { name: "blas" },
+        Dep { name: "blas.cblas", allow_ffi: true },
+    ]
+}

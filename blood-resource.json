@@ -1,0 +1,60 @@
+{
+  "$schema": "https://raw.githubusercontent.com/hashgraph-online/awesome-blood/main/schema/blood-resource-v1.1.0.schema.json",
+  "specVersion": "1.1.0",
+  "name": "tensorblood",
+  "version": "0.1.0",
+  "kind": "benchmark",
+  "summary": "Early-stage native Blood deep learning framework with CPU-only VAE benchmarks, auditable pure and Accelerate backends, and low-RSS multi-tenant packing.",
+  "url": "https://github.com/KhalidAlnujaidi/tensorblood",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KhalidAlnujaidi/tensorblood"
+  },
+  "documentation": "https://github.com/KhalidAlnujaidi/tensorblood/blob/main/bench/vae/BENCHMARK.md",
+  "license": "MIT",
+  "blood": {
+    "testedVersions": [
+      "0.0.23"
+    ],
+    "notes": "Tested with Blood 0.0.23 on Apple M3, macOS arm64, CPU-only Float32."
+  },
+  "platforms": [
+    "macos"
+  ],
+  "maturity": "alpha",
+  "topics": [
+    "deep-learning",
+    "benchmark",
+    "vae",
+    "attention",
+    "simd",
+    "cblas"
+  ],
+  "maintainers": [
+    {
+      "github": "KhalidAlnujaidi",
+      "name": "KiN"
+    }
+  ],
+  "usage": {
+    "summary": "Run the documented Blood check, parity test, and release build commands in README.md, then reproduce CPU-only VAE or MHA benchmark runs from the linked benchmark guides."
+  },
+  "safety": {
+    "notes": [
+      "Early-stage pre-alpha benchmark; not production-ready and not a security audit.",
+      "CBLAS/Accelerate is opt-in trusted native FFI (allow_ffi: true) and is not sandboxed."
+    ]
+  },
+  "links": [
+    {
+      "label": "VAE benchmark guide",
+      "url": "https://github.com/KhalidAlnujaidi/tensorblood/blob/main/bench/vae/BENCHMARK.md",
+      "kind": "documentation"
+    },
+    {
+      "label": "MHA benchmark guide",
+      "url": "https://github.com/KhalidAlnujaidi/tensorblood/blob/main/bench/attn/BENCHMARK.md",
+      "kind": "documentation"
+    }
+  ]
+}

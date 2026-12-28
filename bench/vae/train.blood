@@ -1,0 +1,459 @@
+/// Adam, Sheev13's sequential training loop, and the Jackson-Kang shuffled-epoch loop.
+namespace vae;
+
+@derive(Copy)
+pub struct TrainConfig {
+    pub lr: f32,
+    pub num_samples: u64,
+    pub batch_size: u64,
+    pub early_stopping: bool,
+    pub max_epochs: u64,
+    pub min_es_iters: u64,
+    pub ref_es_iters: u64,
+    pub smooth_es_iters: u64,
+    pub es_thresh: f32,
+    pub beta_nll: bool,
+    pub beta: f32,
+}
+
+/// Defaults of `train_model`: Adam lr 0.01, one sample, batch 10, no early stopping, 1000 steps,
+/// beta=0.5 (beta-NLL off).
+pub fn TrainConfig.defaults() -> TrainConfig {
+    TrainConfig {
+        lr: 0.01f32,
+        num_samples: 1u64,
+        batch_size: 10u64,
+        early_stopping: false,
+        max_epochs: 1000u64,
+        min_es_iters: 300u64,
+        ref_es_iters: 100u64,
+        smooth_es_iters: 100u64,
+        es_thresh: 1e-2f32,
+        beta_nll: false,
+        beta: 0.5f32,
+    }
+}
+
+pub struct TrainReport {
+    /// Weighted ELBO mean per batch at each step (the source calls this `elbo` or
+    /// `beta_nll_elbo` depending on `beta_nll`).
+    pub elbo: Vec<f32>,
+    pub ll: Vec<f32>,
+    pub kl: Vec<f32>,
+    pub rmse: Vec<f32>,
+    /// Homoscedastic noise std per step; empty unless the Gaussian likelihood is homoscedastic.
+    pub noise: Vec<f32>,
+    pub has_noise: bool,
+    pub beta_nll: bool,
+    pub epochs_run: u64,
+}
+
+priv fn adam_values(mut values: Vec<f32>, mut first: Vec<f32>, mut second: Vec<f32>, gradients: [f32], step_size: f32, bc2_sqrt: f32) {
+    let beta1v = std.simd.f32x8.splat(0.9f32)
+    let beta2v = std.simd.f32x8.splat(0.999f32)
+    let om1 = 1.0f32 - 0.9f32
+    let om2 = 1.0f32 - 0.999f32
+    let om1v = std.simd.f32x8.splat(om1)
+    let om2v = std.simd.f32x8.splat(om2)
+    let stepv = std.simd.f32x8.splat(step_size)
+    let bc2v = std.simd.f32x8.splat(bc2_sqrt)
+    let epsv = std.simd.f32x8.splat(1e-8f32)
+    let vector_len = values.len() - values.len() % 8u64
+    let i: u64 = 0u64
+    while i < vector_len {
+        let g = std.simd.f32x8.load_slice(gradients, i)
+        let m = beta1v * std.simd.f32x8.load_slice(first, i) + om1v * g
+        let v = beta2v * std.simd.f32x8.load_slice(second, i) + om2v * g * g
+        let denom = std.simd.f32x8.sqrt(v) / bc2v + epsv
+        let updated = std.simd.f32x8.load_slice(values, i) - stepv * m / denom
+        std.simd.f32x8.store_slice(m, mut first, i)
+        std.simd.f32x8.store_slice(v, mut second, i)
+        std.simd.f32x8.store_slice(updated, mut values, i)
+        i += 8u64
+    }
+    for i in vector_len..values.len() {
+        let g = gradients[i]
+        first[i] = 0.9f32 * first[i] + om1 * g
+        second[i] = 0.999f32 * second[i] + om2 * g * g
+        let denom = std.f32.sqrt(second[i]) / bc2_sqrt + 1e-8f32
+        values[i] -= step_size * first[i] / denom
+    }
+}
+
+priv fn adam_layer(mut l: Layer, step_size: f32, bc2_sqrt: f32) {
+    adam_values(mut l.w, mut l.mw, mut l.vw, l.gw, step_size, bc2_sqrt)
+    adam_values(mut l.b, mut l.mb, mut l.vb, l.gb, step_size, bc2_sqrt)
+}
+
+/// One `torch.optim.Adam(model.parameters(), lr=lr)` step (betas 0.9/0.999, eps 1e-8, no weight
+/// decay), matching the default optimizer used by `train_model`.
+pub fn Model.adam_step(mut m: Model, lr: f32) {
+    m.adam_step += 1u64
+    let beta1: f32 = 0.9f32
+    let beta2: f32 = 0.999f32
+    let t = m.adam_step.to_f32()
+    let bc1 = 1.0f32 - std.f32.pow(beta1, t)
+    let bc2 = 1.0f32 - std.f32.pow(beta2, t)
+    let step_size = lr / bc1
+    let bc2_sqrt = std.f32.sqrt(bc2)
+    for layer in mut m.encoder.layers { adam_layer(mut layer, step_size, bc2_sqrt) }
+    for layer in mut m.decoder.layers { adam_layer(mut layer, step_size, bc2_sqrt) }
+    if m.config.likelihood == LikelihoodKind.Gaussian && m.config.train_noise {
+        let g = m.g_noise_log_std
+        m.m_noise_log_std = beta1 * m.m_noise_log_std + (1.0f32 - beta1) * g
+        m.v_noise_log_std = beta2 * m.v_noise_log_std + (1.0f32 - beta2) * g * g
+        let denom = std.f32.sqrt(m.v_noise_log_std) / bc2_sqrt + 1e-8f32
+        m.noise_log_std -= step_size * m.m_noise_log_std / denom
+    }
+}
+
+priv fn batch_tensor(data: Tensor, batch_index: u64, batch_size: u64, sample_elems: u64, h: u64, w: u64, c: u64) -> Tensor {
+    let start = batch_index * batch_size * sample_elems
+    let count = batch_size * sample_elems
+    let buf: Vec<f32> = Vec.with_capacity<f32>(count)
+    for i in 0..count { buf.push(data.data[start + i]) }
+    Tensor.from_vec(move buf, Shape.of4(batch_size, h, w, c))
+}
+
+priv fn fill_indexed_batch_u8(data: MnistU8, order: [u64], offset: u64, sample_elems: u64, mut out: Tensor) {
+    let batch_size = out.shape.dims[0]
+    for r in 0..batch_size {
+        let start = order[offset + r] * sample_elems
+        let dst = r * sample_elems
+        for i in 0..sample_elems { out.data[dst + i] = data.images[start + i].to_f32() / 255.0f32 }
+    }
+}
+
+priv fn fill_indexed_batch_tensor(data: Tensor, order: [u64], offset: u64, sample_elems: u64, mut out: Tensor) {
+    let batch_size = out.shape.dims[0]
+    for r in 0..batch_size {
+        let start = order[offset + r] * sample_elems
+        let dst = r * sample_elems
+        for i in 0..sample_elems { out.data[dst + i] = data.data[start + i] }
+    }
+}
+
+/// Trains one shuffled epoch from a normalized NHWC float tensor, dropping the final incomplete
+/// batch. Used for spatial/Conv-VAE datasets such as CIFAR-10.
+pub fn train_shuffled_epoch_tensor(
+    mut m: Model,
+    data: Tensor,
+    batch_size: u64,
+    lr: f32,
+    mut rng: std.rand.Rng,
+) -> f32 needs { std.tasks.Tasks, blas.Blas } {
+    assert data.shape.ndim == 4u64
+    assert data.shape.dims[1] == m.config.image_h && data.shape.dims[2] == m.config.image_w && data.shape.dims[3] == m.config.channels
+    assert batch_size > 0u64
+    let rows = data.shape.dims[0]
+    let num_batches = rows / batch_size
+    assert num_batches > 0u64
+    let order: Vec<u64> = Vec.with_capacity<u64>(rows)
+    for i in 0..rows { order.push(i) }
+    rng.shuffle(mut order)
+    let sample_elems = m.config.image_h * m.config.image_w * m.config.channels
+    let batch = Tensor.zeros(Shape.of4(batch_size, m.config.image_h, m.config.image_w, m.config.channels))
+    let total_loss: f32 = 0.0f32
+    for batch_index in 0..num_batches {
+        m.zero_grad_lazy()
+        fill_indexed_batch_tensor(data, order.view_of(), batch_index * batch_size, sample_elems, mut batch)
+        let res = m.elbo_forward(batch, 1u64, false, 0.5f32, mut rng)
+        let batch_loss = -res.metrics.elbo
+        total_loss += match m.config.elbo_reduction {
+            ElboReduction.Sum => batch_loss,
+            ElboReduction.Mean => batch_loss * batch_size.to_f32(),
+        }
+        m.elbo_backward(batch, res)
+        m.adam_step(lr)
+    }
+    total_loss / (num_batches * batch_size).to_f32()
+}
+
+/// Trains one shuffled CIFAR epoch streaming batches directly from an mmap-backed stream into a
+/// reusable batch ring buffer; no full normalized dataset tensor is allocated.
+pub fn train_shuffled_epoch_cifar(
+    mut m: Model,
+    stream: CifarStream,
+    rows: u64,
+    batch_size: u64,
+    lr: f32,
+    mut rng: std.rand.Rng,
+) -> f32 needs { std.tasks.Tasks, blas.Blas } {
+    assert m.config.image_h == 32u64 && m.config.image_w == 32u64 && m.config.channels == 3u64
+    assert batch_size > 0u64 && rows > 0u64 && rows <= stream.len()
+    let num_batches = rows / batch_size
+    assert num_batches > 0u64
+    let order: Vec<u64> = Vec.with_capacity<u64>(rows)
+    for i in 0..rows { order.push(i) }
+    rng.shuffle(mut order)
+    let batch = BatchRing.new(batch_size)
+    let total_loss: f32 = 0.0f32
+    for batch_index in 0..num_batches {
+        m.zero_grad_lazy()
+        stream.fill_indexed_batch(order.view_of(), batch_index * batch_size, batch_size, mut batch.buffer)
+        let res = m.elbo_forward(batch.buffer, 1u64, false, 0.5f32, mut rng)
+        let batch_loss = -res.metrics.elbo
+        total_loss += match m.config.elbo_reduction {
+            ElboReduction.Sum => batch_loss,
+            ElboReduction.Mean => batch_loss * batch_size.to_f32(),
+        }
+        m.elbo_backward(batch.buffer, res)
+        m.adam_step(lr)
+    }
+    total_loss / (num_batches * batch_size).to_f32()
+}
+
+/// Evaluates a CIFAR stream with zero reparameterization noise, reusing one batch ring buffer.
+pub fn evaluate_cifar_stream(mut m: Model, stream: CifarStream, rows: u64, batch_size: u64) -> f32 needs { std.tasks.Tasks, blas.Blas } {
+    assert m.config.image_h == 32u64 && m.config.image_w == 32u64 && m.config.channels == 3u64
+    assert batch_size > 0u64 && rows > 0u64 && rows <= stream.len()
+    let num_batches = rows / batch_size
+    assert num_batches > 0u64
+    let batch = BatchRing.new(batch_size)
+    let total_loss: f32 = 0.0f32
+    m.set_grad_enabled(false)
+    for batch_index in 0..num_batches {
+        stream.fill_batch(batch_index * batch_size, batch_size, mut batch.buffer)
+        let eps = Tensor.zeros(Shape.of3(batch_size, 1u64, m.config.latent_dim))
+        let res = m.elbo_forward_eps(batch.buffer, 1u64, false, 0.5f32, move eps)
+        let batch_loss = -res.metrics.elbo
+        total_loss += match m.config.elbo_reduction {
+            ElboReduction.Sum => batch_loss,
+            ElboReduction.Mean => batch_loss * batch_size.to_f32(),
+        }
+    }
+    m.set_grad_enabled(true)
+    total_loss / (num_batches * batch_size).to_f32()
+}
+
+/// Evaluates a normalized NHWC float tensor with zero reparameterization noise.
+pub fn evaluate_tensor(mut m: Model, data: Tensor, batch_size: u64) -> f32 needs { std.tasks.Tasks, blas.Blas } {
+    assert data.shape.ndim == 4u64
+    assert data.shape.dims[1] == m.config.image_h && data.shape.dims[2] == m.config.image_w && data.shape.dims[3] == m.config.channels
+    assert batch_size > 0u64
+    let rows = data.shape.dims[0]
+    let num_batches = rows / batch_size
+    assert num_batches > 0u64
+    let order: Vec<u64> = Vec.with_capacity<u64>(rows)
+    for i in 0..rows { order.push(i) }
+    let sample_elems = m.config.image_h * m.config.image_w * m.config.channels
+    let batch = Tensor.zeros(Shape.of4(batch_size, m.config.image_h, m.config.image_w, m.config.channels))
+    let total_loss: f32 = 0.0f32
+    m.set_grad_enabled(false)
+    for batch_index in 0..num_batches {
+        fill_indexed_batch_tensor(data, order.view_of(), batch_index * batch_size, sample_elems, mut batch)
+        let eps = Tensor.zeros(Shape.of3(batch_size, 1u64, m.config.latent_dim))
+        let res = m.elbo_forward_eps(batch, 1u64, false, 0.5f32, move eps)
+        let batch_loss = -res.metrics.elbo
+        total_loss += match m.config.elbo_reduction {
+            ElboReduction.Sum => batch_loss,
+            ElboReduction.Mean => batch_loss * batch_size.to_f32(),
+        }
+    }
+    m.set_grad_enabled(true)
+    total_loss / (num_batches * batch_size).to_f32()
+}
+
+/// Trains one shuffled MNIST epoch from raw bytes, dropping the incomplete final batch like the
+/// tutorial's `x.view(batch_size, x_dim)` loop requires. The returned loss is the sum-reduced
+/// BCE + KL averaged over examples. Optimizer moments and Adam's step counter persist across
+/// epochs, and one normalized batch tensor is reused for all steps.
+pub fn train_shuffled_epoch(
+    mut m: Model,
+    data: MnistU8,
+    batch_size: u64,
+    lr: f32,
+    mut rng: std.rand.Rng,
+) -> f32 needs { std.tasks.Tasks, blas.Blas } {
+    assert m.config.image_h == 28u64 && m.config.image_w == 28u64 && m.config.channels == 1u64
+    assert batch_size > 0u64
+    let rows = data.count
+    assert data.images.len() == rows * 28u64 * 28u64
+    let num_batches = rows / batch_size
+    assert num_batches > 0u64
+    let order: Vec<u64> = Vec.with_capacity<u64>(rows)
+    for i in 0..rows { order.push(i) }
+    rng.shuffle(mut order)
+    let sample_elems = m.config.image_h * m.config.image_w * m.config.channels
+    let batch = Tensor.zeros(Shape.of4(batch_size, m.config.image_h, m.config.image_w, m.config.channels))
+    let total_loss: f32 = 0.0f32
+    for batch_index in 0..num_batches {
+        m.zero_grad_lazy()
+        fill_indexed_batch_u8(data, order.view_of(), batch_index * batch_size, sample_elems, mut batch)
+        let res = m.elbo_forward(batch, 1u64, false, 0.5f32, mut rng)
+        let batch_loss = -res.metrics.elbo
+        total_loss += match m.config.elbo_reduction {
+            ElboReduction.Sum => batch_loss,
+            ElboReduction.Mean => batch_loss * batch_size.to_f32(),
+        }
+        m.elbo_backward(batch, res)
+        m.adam_step(lr)
+    }
+    total_loss / (num_batches * batch_size).to_f32()
+}
+
+/// Evaluates summed BCE + KL on raw MNIST using zero reparameterization noise (the posterior
+/// mean), without changing gradients or optimizer state.
+pub fn evaluate_mnist_u8(mut m: Model, data: MnistU8, batch_size: u64) -> f32 needs { std.tasks.Tasks, blas.Blas } {
+    assert m.config.image_h == 28u64 && m.config.image_w == 28u64 && m.config.channels == 1u64
+    assert batch_size > 0u64
+    let rows = data.count
+    let num_batches = rows / batch_size
+    assert num_batches > 0u64
+    let order: Vec<u64> = Vec.with_capacity<u64>(rows)
+    for i in 0..rows { order.push(i) }
+    let sample_elems = m.config.image_h * m.config.image_w * m.config.channels
+    let batch = Tensor.zeros(Shape.of4(batch_size, m.config.image_h, m.config.image_w, m.config.channels))
+    let total_loss: f32 = 0.0f32
+    m.set_grad_enabled(false)
+    for batch_index in 0..num_batches {
+        fill_indexed_batch_u8(data, order.view_of(), batch_index * batch_size, sample_elems, mut batch)
+        let eps = Tensor.zeros(Shape.of3(batch_size, 1u64, m.config.latent_dim))
+        let res = m.elbo_forward_eps(batch, 1u64, false, 0.5f32, move eps)
+        let batch_loss = -res.metrics.elbo
+        total_loss += match m.config.elbo_reduction {
+            ElboReduction.Sum => batch_loss,
+            ElboReduction.Mean => batch_loss * batch_size.to_f32(),
+        }
+    }
+    m.set_grad_enabled(true)
+    total_loss / (num_batches * batch_size).to_f32()
+}
+
+/// Trains `m` on `data` shaped `[N, H, W, C]` in NHWC row-major order for `max_epochs` steps.
+/// Mirrors `utils.py::train_model`: batches are formed once (`N // batch_size` drop-remainder) and
+/// cycled sequentially (the source constructs a shuffled DataLoader but iterates `dataset`
+/// directly), each step zeroes gradients, computes the ELBO with fresh noise from `rng`, applies
+/// Adam, and records metrics; optional early stopping compares smoothed ELBO windows.
+pub fn train_model(
+    mut m: Model,
+    data: Tensor,
+    tcfg: TrainConfig,
+    mut rng: std.rand.Rng,
+) -> TrainReport needs { std.tasks.Tasks, blas.Blas } {
+    assert data.shape.ndim == 4u64
+    assert data.shape.dims[1] == m.config.image_h && data.shape.dims[2] == m.config.image_w && data.shape.dims[3] == m.config.channels
+    assert tcfg.batch_size > 0u64 && tcfg.num_samples > 0u64
+    let rows = data.shape.dims[0]
+    let num_batches = rows / tcfg.batch_size
+    assert num_batches > 0u64
+    let sample_elems = m.config.image_h * m.config.image_w * m.config.channels
+    m.reset_optimizer()
+    m.zero_grad()
+    let elbo_hist: Vec<f32> = []
+    let ll_hist: Vec<f32> = []
+    let kl_hist: Vec<f32> = []
+    let rmse_hist: Vec<f32> = []
+    let noise_hist: Vec<f32> = []
+    let has_noise = false
+    let epochs_run: u64 = 0u64
+    for step in 0..tcfg.max_epochs {
+        m.zero_grad()
+        let batch_index = step % num_batches
+        let x = batch_tensor(data, batch_index, tcfg.batch_size, sample_elems, m.config.image_h, m.config.image_w, m.config.channels)
+        let res = m.elbo_forward(x, tcfg.num_samples, tcfg.beta_nll, tcfg.beta, mut rng)
+        m.elbo_backward(x, res)
+        m.adam_step(tcfg.lr)
+        elbo_hist.push(res.metrics.elbo)
+        ll_hist.push(res.metrics.ll)
+        kl_hist.push(res.metrics.kl)
+        rmse_hist.push(res.metrics.rmse)
+        if res.metrics.has_noise {
+            has_noise = true
+            noise_hist.push(res.metrics.noise)
+        }
+        epochs_run = step + 1u64
+        if tcfg.early_stopping && step > tcfg.min_es_iters {
+            let n = elbo_hist.len()
+            let sm = tcfg.smooth_es_iters
+            let rf = tcfg.ref_es_iters
+            if sm > 0u64 && rf > 0u64 && n >= sm + rf {
+                let curr_sum: f32 = 0.0f32
+                for k in n - sm..n { curr_sum += elbo_hist[k] }
+                let curr_loss = -curr_sum / sm.to_f32()
+                let ref_sum: f32 = 0.0f32
+                for k in n - rf - sm..n - rf { ref_sum += elbo_hist[k] }
+                let ref_loss = -ref_sum / sm.to_f32()
+                if (ref_loss - curr_loss).abs() < (tcfg.es_thresh * ref_loss).abs() {
+                    break
+                }
+            }
+        }
+    }
+    TrainReport {
+        elbo: elbo_hist,
+        ll: ll_hist,
+        kl: kl_hist,
+        rmse: rmse_hist,
+        noise: noise_hist,
+        has_noise,
+        beta_nll: tcfg.beta_nll,
+        epochs_run,
+    }
+}
+
+pub fn TrainConfig.with_lr(c: TrainConfig, v: f32) -> TrainConfig {
+    let r: TrainConfig = c
+    r.lr = v
+    r
+}
+
+pub fn TrainConfig.with_num_samples(c: TrainConfig, v: u64) -> TrainConfig {
+    let r: TrainConfig = c
+    r.num_samples = v
+    r
+}
+
+pub fn TrainConfig.with_batch_size(c: TrainConfig, v: u64) -> TrainConfig {
+    let r: TrainConfig = c
+    r.batch_size = v
+    r
+}
+
+pub fn TrainConfig.with_max_epochs(c: TrainConfig, v: u64) -> TrainConfig {
+    let r: TrainConfig = c
+    r.max_epochs = v
+    r
+}
+
+pub fn TrainConfig.with_beta_nll(c: TrainConfig, v: bool) -> TrainConfig {
+    let r: TrainConfig = c
+    r.beta_nll = v
+    r
+}
+
+pub fn TrainConfig.with_beta(c: TrainConfig, v: f32) -> TrainConfig {
+    let r: TrainConfig = c
+    r.beta = v
+    r
+}
+
+pub fn TrainConfig.with_early_stopping(c: TrainConfig, v: bool) -> TrainConfig {
+    let r: TrainConfig = c
+    r.early_stopping = v
+    r
+}
+
+pub fn TrainConfig.with_min_es_iters(c: TrainConfig, v: u64) -> TrainConfig {
+    let r: TrainConfig = c
+    r.min_es_iters = v
+    r
+}
+
+pub fn TrainConfig.with_ref_es_iters(c: TrainConfig, v: u64) -> TrainConfig {
+    let r: TrainConfig = c
+    r.ref_es_iters = v
+    r
+}
+
+pub fn TrainConfig.with_smooth_es_iters(c: TrainConfig, v: u64) -> TrainConfig {
+    let r: TrainConfig = c
+    r.smooth_es_iters = v
+    r
+}
+
+pub fn TrainConfig.with_es_thresh(c: TrainConfig, v: f32) -> TrainConfig {
+    let r: TrainConfig = c
+    r.es_thresh = v
+    r
+}

@@ -1,0 +1,169 @@
+/// Network builders matching the layer layout logic in `Sheev13/vae/networks.py`
+/// (`EncodingCNN` / `DecodingCNN` automatic stride/padding/pool/upsample selection) and the MLP
+/// encoder/decoder stacks in `vae.py`.
+namespace vae;
+
+priv fn pow_u64(base: u64, exp: u64) -> u64 {
+    let r: u64 = 1u64
+    for _ in 0..exp { r *= base }
+    r
+}
+
+/// Builds the encoder network (raw output dimension = `latent_dim * posterior_multiplier`).
+pub fn build_encoder(config: Config) -> Net {
+    let net = Net.new()
+    let enc_out = config.latent_dim * posterior_multiplier(config)
+    match config.enc_arch {
+        Arch.Mlp => {
+            let dims: Vec<u64> = []
+            dims.push(config.image_h * config.image_w * config.channels)
+            for i in 0..config.enc_mlp_hidden_len { dims.push(config.enc_mlp_hidden[i]) }
+            dims.push(enc_out)
+            for i in 0..dims.len() - 1u64 {
+                if i + 2u64 < dims.len() {
+                    net.push(Layer.fused_linear(dims[i], dims[i + 1u64], config.hidden_activation))
+                } else {
+                    net.push(Layer.linear(dims[i], dims[i + 1u64]))
+                }
+            }
+            net
+        }
+        Arch.Cnn => {
+            assert config.enc_cnn_chans_len > 0u64
+            let ch: Vec<u64> = []
+            for i in 0..config.enc_cnn_chans_len { ch.push(config.enc_cnn_chans[i]) }
+            if ch[0] != config.channels {
+                let ch2: Vec<u64> = []
+                ch2.push(config.channels)
+                for i in 0..ch.len() { ch2.push(ch[i]) }
+                ch.clear()
+                for i in 0..ch2.len() { ch.push(ch2[i]) }
+            }
+            let last_idx = ch.len() - 1u64
+            if ch[last_idx] == config.latent_dim {
+                ch[last_idx] = config.latent_dim * posterior_multiplier(config)
+            }
+            if ch[last_idx] != enc_out {
+                ch.push(enc_out)
+            }
+            assert ch.len() >= 2u64
+            let nconv = ch.len() - 1u64
+            // Quirk preserved from Sheev13/vae: Encoder never forwards `image_dims` to
+            // EncodingCNN, so the encoder's automatic stride/limit/kernel choice always assumes
+            // the EncodingCNN default (28, 28) even for other image sizes.
+            let max_dim: u64 = if config.image_h > config.image_w { config.image_h } else { config.image_w }
+            let min_dim: u64 = if config.image_h < config.image_w { config.image_h } else { config.image_w }
+            let ds: u64 = 2u64
+            let md = max_dim
+            for _ in 0..nconv { md /= 2u64 }
+            if md > 1u64 {
+                ds = 3u64
+                md = max_dim
+                for _ in 0..nconv { md /= 3u64 }
+                assert md <= 1u64
+            }
+            let limit: u64 = ch.len() - 2u64
+            let pwr: u64 = 1u64
+            let layer: u64 = 0u64
+            while layer < ch.len() {
+                if pwr > min_dim {
+                    limit = layer - 1u64
+                    break
+                }
+                layer += 1u64
+                pwr *= ds
+            }
+            let ksize: u64 = config.kernel_size
+            if ds == 2u64 && ksize % 2u64 != 0u64 { ksize += 1u64 }
+            if ds == 3u64 && ksize % 2u64 == 0u64 { ksize -= 1u64 }
+            assert ksize >= ds
+            let pad = (ksize - ds) / 2u64
+            let second_kernel = if ksize % 2u64 == 0u64 { ksize - 1u64 } else { ksize }
+            let same_pad = (second_kernel - 1u64) / 2u64
+            let i: u64 = 0u64
+            while i + 1u64 < ch.len() {
+                if i <= limit { net.push(Layer.conv2d(ch[i], ch[i + 1u64], ksize, ksize, ds, pad)) }
+                if i == limit { net.push(Layer.adaptive_avg_pool()) }
+                if i > limit { net.push(Layer.conv2d(ch[i], ch[i + 1u64], second_kernel, second_kernel, 1u64, same_pad)) }
+                if i + 2u64 < ch.len() { net.push(Layer.relu()) }
+                i += 1u64
+            }
+            net
+        }
+    }
+}
+
+/// Builds the decoder network (raw output channels = `channels * likelihood_multiplier`).
+pub fn build_decoder(config: Config) -> Net {
+    let net = Net.new()
+    match config.dec_arch {
+        Arch.Mlp => {
+            let dims: Vec<u64> = []
+            dims.push(config.latent_dim)
+            for i in 0..config.dec_mlp_hidden_len { dims.push(config.dec_mlp_hidden[i]) }
+            dims.push(config.image_h * config.image_w * config.channels * likelihood_multiplier(config))
+            for i in 0..dims.len() - 1u64 {
+                if i + 2u64 < dims.len() {
+                    net.push(Layer.fused_linear(dims[i], dims[i + 1u64], config.hidden_activation))
+                } else {
+                    net.push(Layer.linear(dims[i], dims[i + 1u64]))
+                }
+            }
+            net
+        }
+        Arch.Cnn => {
+            assert config.dec_cnn_chans_len > 0u64
+            let ch: Vec<u64> = []
+            for i in 0..config.dec_cnn_chans_len { ch.push(config.dec_cnn_chans[i]) }
+            if ch[0] != config.latent_dim {
+                let ch2: Vec<u64> = []
+                ch2.push(config.latent_dim)
+                for i in 0..ch.len() { ch2.push(ch[i]) }
+                ch.clear()
+                for i in 0..ch2.len() { ch.push(ch2[i]) }
+            }
+            let target_c = config.channels * likelihood_multiplier(config)
+            let last_idx = ch.len() - 1u64
+            if ch[last_idx] == config.channels {
+                ch[last_idx] = target_c
+            }
+            if ch[last_idx] != target_c {
+                ch.push(target_c)
+            }
+            assert ch.len() >= 2u64
+            let min_dim = if config.image_h < config.image_w { config.image_h } else { config.image_w }
+            let us: u64 = 2u64
+            if pow_u64(2u64, ch.len()) < min_dim {
+                us = 3u64
+                assert pow_u64(3u64, ch.len()) >= min_dim
+            }
+            let limit: u64 = ch.len() - 2u64
+            let pwr: u64 = 1u64
+            let layer: u64 = 0u64
+            while layer < ch.len() {
+                if pwr > min_dim {
+                    limit = layer - 1u64
+                    break
+                }
+                layer += 1u64
+                pwr *= us
+            }
+            let ksize: u64 = config.kernel_size
+            if us == 2u64 && ksize % 2u64 != 0u64 { ksize += 1u64 }
+            if us == 3u64 && ksize % 2u64 == 0u64 { ksize -= 1u64 }
+            assert ksize >= us
+            let pad = (ksize - us) / 2u64
+            let second_kernel = if ksize % 2u64 == 0u64 { ksize - 1u64 } else { ksize }
+            let same_pad = (second_kernel - 1u64) / 2u64
+            let i: u64 = 0u64
+            while i + 1u64 < ch.len() {
+                if i < limit { net.push(Layer.conv_transpose2d(ch[i], ch[i + 1u64], ksize, ksize, us, pad)) }
+                if i == limit { net.push(Layer.upsample(config.image_h, config.image_w)) }
+                if i >= limit { net.push(Layer.conv_transpose2d(ch[i], ch[i + 1u64], second_kernel, second_kernel, 1u64, same_pad)) }
+                if i + 2u64 < ch.len() { net.push(Layer.relu()) }
+                i += 1u64
+            }
+            net
+        }
+    }
+}

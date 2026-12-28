@@ -1,0 +1,282 @@
+/// MNIST IDX loading (gzip or raw) and a deterministic synthetic image dataset for demos/tests.
+namespace vae;
+
+pub struct MnistU8 {
+    /// Raw MNIST pixels in row-major `[count, 28, 28, 1]` order.
+    pub images: Vec<u8>,
+    pub labels: Vec<u8>,
+    pub count: u64,
+}
+
+pub struct Mnist {
+    /// Normalized NHWC images in `[0, 1]`, shape `[count, 28, 28, 1]`.
+    pub images: Tensor,
+    pub labels: Vec<u8>,
+    pub count: u64,
+}
+
+priv fn maybe_gunzip(move raw: Vec<u8>) -> Vec<u8> fails { std.compress.gzip.Error } {
+    if raw.len() >= 2u64 && raw[0] == 0x1fu8 && raw[1] == 0x8bu8 {
+        std.compress.gzip.decompress(raw.view_of(), std.u64.MAX)?
+    } else {
+        raw
+    }
+}
+
+/// Parses an IDX3 image file (gzip-compressed or raw) into normalized `[N, 28, 28, 1]` f32 pixels,
+/// taking at most `take` images. Supports the standard 28x28 MNIST layout.
+pub fn parse_idx_images(raw: [u8], take: u64) -> Tensor {
+    assert raw.len() >= 16u64
+    let magic = std.bytes.load_u32_be(raw, 0u64)
+    assert magic == 2051u32
+    let total = std.bytes.load_u32_be(raw, 4u64).to_u64()
+    let rows = std.bytes.load_u32_be(raw, 8u64).to_u64()
+    let cols = std.bytes.load_u32_be(raw, 12u64).to_u64()
+    assert rows == 28u64 && cols == 28u64
+    let eff = if take < total { take } else { total }
+    let per = rows * cols
+    assert raw.len() >= 16u64 + total * per
+    let data: Vec<f32> = Vec.with_capacity<f32>(eff * per)
+    for i in 0..eff * per {
+        data.push(raw[16u64 + i].to_f32() / 255.0f32)
+    }
+    Tensor.from_vec(move data, Shape.of4(eff, rows, cols, 1u64))
+}
+
+/// Parses an IDX1 label file (gzip-compressed or raw), taking at most `take` labels.
+pub fn parse_idx_labels(raw: [u8], take: u64) -> Vec<u8> {
+    assert raw.len() >= 8u64
+    let magic = std.bytes.load_u32_be(raw, 0u64)
+    assert magic == 2049u32
+    let total = std.bytes.load_u32_be(raw, 4u64).to_u64()
+    let eff = if take < total { take } else { total }
+    assert raw.len() >= 8u64 + total
+    let labels: Vec<u8> = Vec.with_capacity<u8>(eff)
+    for i in 0..eff { labels.push(raw[8u64 + i]) }
+    labels
+}
+
+pub fn parse_idx_images_u8(raw: [u8], take: u64) -> Vec<u8> {
+    assert raw.len() >= 16u64
+    let magic = std.bytes.load_u32_be(raw, 0u64)
+    assert magic == 2051u32
+    let total = std.bytes.load_u32_be(raw, 4u64).to_u64()
+    let rows = std.bytes.load_u32_be(raw, 8u64).to_u64()
+    let cols = std.bytes.load_u32_be(raw, 12u64).to_u64()
+    assert rows == 28u64 && cols == 28u64
+    let eff = if take < total { take } else { total }
+    let per = rows * cols
+    assert raw.len() >= 16u64 + total * per
+    let out = Vec.with_capacity<u8>(eff * per)
+    for i in 0..eff * per { out.push(raw[16u64 + i]) }
+    out
+}
+
+/// Loads an MNIST split without expanding the complete dataset to Float32.
+pub fn load_mnist_u8(
+    images_path: str,
+    labels_path: str,
+    take: u64,
+) -> MnistU8 needs { std.sys.Fs } fails { std.sys.IoError, std.compress.gzip.Error } {
+    let raw_img = maybe_gunzip(std.sys.Fs.read(images_path)?)?
+    let raw_lbl = maybe_gunzip(std.sys.Fs.read(labels_path)?)?
+    let images = parse_idx_images_u8(raw_img.view_of(), take)
+    let labels = parse_idx_labels(raw_lbl.view_of(), take)
+    let count = labels.len()
+    assert images.len() == count * 28u64 * 28u64
+    MnistU8 { images, labels, count }
+}
+
+/// Loads an MNIST split from paths (`.gz` or uncompressed IDX accepted), taking `take` images.
+pub fn load_mnist(
+    images_path: str,
+    labels_path: str,
+    take: u64,
+) -> Mnist needs { std.sys.Fs } fails { std.sys.IoError, std.compress.gzip.Error } {
+    let raw_img = maybe_gunzip(std.sys.Fs.read(images_path)?)?
+    let raw_lbl = maybe_gunzip(std.sys.Fs.read(labels_path)?)?
+    let images = parse_idx_images(raw_img.view_of(), take)
+    let labels = parse_idx_labels(raw_lbl.view_of(), take)
+    let count = images.shape.dims[0]
+    assert labels.len() == count
+    Mnist { images, labels, count }
+}
+
+priv fn cifar_record_size(label_bytes: u64) -> u64 {
+    1u64 + label_bytes + 3072u64
+}
+
+/// Parses records `[start, start + count)` from a CIFAR binary byte slice into `out`
+/// `[count, 32, 32, 3]` NHWC rows, converting channel planes R,G,B into interleaved pixels.
+/// The caller supplies a reusable `out` buffer for streaming batches; no intermediate Vec is
+/// allocated.
+pub fn parse_cifar_chunk_into(raw: [u8], start: u64, count: u64, label_bytes: u64, mut out: Tensor) {
+    let record_size = cifar_record_size(label_bytes)
+    assert out.shape.ndim == 4u64 && out.shape.dims[0] >= count
+    assert out.shape.dims[1] == 32u64 && out.shape.dims[2] == 32u64 && out.shape.dims[3] == 3u64
+    assert start <= raw.len() / record_size && count <= raw.len() / record_size - start
+    for i in 0..count {
+        let base = (start + i) * record_size + 1u64 + label_bytes
+        let dst_base = i * 3072u64
+        for y in 0..32u64 {
+            for x in 0..32u64 {
+                for c in 0..3u64 {
+                    let src = base + c * 1024u64 + y * 32u64 + x
+                    let dst = dst_base + ((y * 32u64 + x) * 3u64 + c)
+                    out.data[dst] = raw[src].to_f32() / 255.0f32
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_cifar_bin(raw: [u8], take: u64, label_bytes: u64) -> Tensor {
+    let record_size = cifar_record_size(label_bytes)
+    assert raw.len() >= record_size
+    let total = raw.len() / record_size
+    let eff = if take < total { take } else { total }
+    assert eff > 0u64
+    let out = Tensor.zeros(Shape.of4(eff, 32u64, 32u64, 3u64))
+    parse_cifar_chunk_into(raw, 0u64, eff, label_bytes, mut out)
+    out
+}
+
+/// Parses one CIFAR-10 binary batch file (`data_batch_*.bin` or `test_batch.bin`) into normalized
+/// NHWC `[N, 32, 32, 3]` f32 images, taking at most `take` records. Each record has one label byte
+/// followed by 1024 red, 1024 green, and 1024 blue bytes.
+pub fn parse_cifar10_bin(raw: [u8], take: u64) -> Tensor {
+    parse_cifar_bin(raw, take, 0u64)
+}
+
+/// Loads one CIFAR-10 binary batch file into a normalized NHWC float tensor using a read-only
+/// memory map; only records actually parsed are faulted into RSS.
+pub fn load_cifar10_bin(path: str, take: u64) -> Tensor needs { std.sys.Fs } fails { std.sys.IoError } {
+    let map: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let out = parse_cifar_bin(map.view_of(), take, 0u64)
+    let _ = std.ReadMap.close(move map) ?? ()
+    out
+}
+
+/// Eager whole-file CIFAR-10 loader retained as the loader-buffering comparison baseline.
+pub fn load_cifar10_bin_eager(path: str, take: u64) -> Tensor needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    parse_cifar10_bin(raw.view_of(), take)
+}
+
+/// Parses one CIFAR-100 binary batch file (`train.bin` or `test.bin`) into normalized NHWC
+/// `[N, 32, 32, 3]` f32 images, taking at most `take` records. CIFAR-100 records have a coarse
+/// label byte and a fine label byte before the 3072 channel-plane pixel bytes.
+pub fn parse_cifar100_bin(raw: [u8], take: u64) -> Tensor {
+    parse_cifar_bin(raw, take, 1u64)
+}
+
+/// Loads one CIFAR-100 binary batch file into a normalized NHWC float tensor using a read-only
+/// memory map; only records actually parsed are faulted into RSS.
+pub fn load_cifar100_bin(path: str, take: u64) -> Tensor needs { std.sys.Fs } fails { std.sys.IoError } {
+    let map: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let out = parse_cifar_bin(map.view_of(), take, 1u64)
+    let _ = std.ReadMap.close(move map) ?? ()
+    out
+}
+
+/// Eager whole-file CIFAR-100 loader retained as the loader-buffering comparison baseline.
+pub fn load_cifar100_bin_eager(path: str, take: u64) -> Tensor needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    parse_cifar100_bin(raw.view_of(), take)
+}
+
+/// Read-only memory-mapped CIFAR binary stream with lazy paging and reusable-batch fill helpers.
+/// Owns its `std.ReadMap` until `close(move s)`; no whole-file heap copy is made.
+pub linear struct CifarStream {
+    priv map: std.ReadMap,
+    pub label_bytes: u64,
+    pub record_size: u64,
+    pub total: u64,
+}
+
+pub fn CifarStream.open(path: str, label_bytes: u64) -> CifarStream needs { std.sys.Fs } fails { std.sys.IoError } {
+    let map: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let rec = cifar_record_size(label_bytes)
+    let n = map.len() / rec
+    assert n > 0u64
+    CifarStream { map: move map, label_bytes, record_size: rec, total: n }
+}
+
+pub fn CifarStream.len(s: CifarStream) -> u64 {
+    s.total
+}
+
+pub fn CifarStream.close(move s: CifarStream) fails { std.os.Errno } {
+    match s {
+        CifarStream { map, .. } => std.ReadMap.close(move map)?,
+    }
+}
+
+/// Holds a reusable batch buffer that [[CifarStream.fill_indexed_batch]] fills from mmap pages.
+pub struct BatchRing {
+    pub buffer: Tensor,
+    pub batch_size: u64,
+}
+
+pub fn BatchRing.new(batch_size: u64) -> BatchRing {
+    BatchRing { buffer: Tensor.zeros(Shape.of4(batch_size, 32u64, 32u64, 3u64)), batch_size }
+}
+
+/// Fills `out` `[count, 32, 32, 3]` from records `[start, start + count)` without allocating.
+pub fn CifarStream.fill_batch(s: CifarStream, start: u64, count: u64, mut out: Tensor) {
+    assert count > 0u64 && start <= s.total && count <= s.total - start
+    parse_cifar_chunk_into(s.map.view_of(), start, count, s.label_bytes, mut out)
+}
+
+/// Gathers a shuffled batch by sample indices directly from the mmap into a reusable batch
+/// tensor; pages outside the requested records are never faulted.
+pub fn CifarStream.fill_indexed_batch(s: CifarStream, order: [u64], offset: u64, count: u64, mut out: Tensor) {
+    assert out.shape.ndim == 4u64 && out.shape.dims[0] >= count
+    assert out.shape.dims[1] == 32u64 && out.shape.dims[2] == 32u64 && out.shape.dims[3] == 3u64
+    assert offset <= order.len() && count <= order.len() - offset
+    let raw = s.map.view_of()
+    for r in 0..count {
+        let rec = order[offset + r]
+        assert rec < s.total
+        let base = rec * s.record_size + 1u64 + s.label_bytes
+        let dst_base = r * 3072u64
+        for y in 0..32u64 {
+            for x in 0..32u64 {
+                for c in 0..3u64 {
+                    let src = base + c * 1024u64 + y * 32u64 + x
+                    let dst = dst_base + ((y * 32u64 + x) * 3u64 + c)
+                    out.data[dst] = raw[src].to_f32() / 255.0f32
+                }
+            }
+        }
+    }
+}
+
+/// Deterministic synthetic NHWC images in `[0, 1]` with four simple shape families (horizontal
+/// bar, vertical bar, square, diagonal), useful for an offline smoke demo and training tests.
+pub fn synthetic_images(count: u64, h: u64, w: u64, c: u64) -> Tensor {
+    assert count > 0u64 && h >= 4u64 && w >= 4u64 && c >= 1u64
+    let per = h * w * c
+    let data: Vec<f32> = Vec.with_capacity<f32>(count * per)
+    for n in 0..count {
+        let kind = n % 4u64
+        let band = n % (h - 2u64) + 1u64
+        let col = n % (w - 2u64) + 1u64
+        for hi in 0..h {
+            for wi in 0..w {
+                let shape: f32 = if (
+                    (kind == 0u64 && (hi == band || hi == band + 1u64))
+                    || (kind == 1u64 && (wi == col || wi == col + 1u64))
+                    || (kind == 2u64 && hi >= 2u64 && hi < h - 2u64 && wi >= 2u64 && wi < w - 2u64)
+                    || (kind == 3u64 && (hi == wi || hi + wi + 1u64 == h))
+                ) { 0.9f32 } else { 0.05f32 }
+                for ci in 0..c {
+                    let noise = det_value((n * per + (hi * w + wi) * c + ci) % 997u64) * 0.2f32
+                    let v = std.f32.clamp(shape + noise, 0.0f32, 1.0f32)
+                    data.push(v)
+                }
+            }
+        }
+    }
+    Tensor.from_vec(move data, Shape.of4(count, h, w, c))
+}
