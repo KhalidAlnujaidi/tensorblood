@@ -8,4 +8,5 @@ Workspace {
         "bench/vae",
         "bench/attn",
     ]
+    toolchain: "0.0.23"
 }
