@@ -1,0 +1,83 @@
+/// `tensorblood` v0.1 public library index.
+///
+/// All public items live in `namespace tensorblood` across `src/`; `src/blas.blood` keeps the pure
+/// BLAS service/contract in `namespace blas` (zero FFI). Public exports:
+///
+/// - `dtype.blood`: `DType`
+/// - `tensor.blood`: `Shape`, `Strides`, `Tensor`, `TensorView`, `StreamRng`, `stream_rng`,
+///   `det_value`, `sigmoid`, `softplus`, `primitives_selfcheck`
+/// - `autograd.blood`: `GradGuard`, `no_grad`
+/// - `backend.blood`: `GemmBackend`, `Backend`, packed GEMM dispatch (`gemm_nn`, `gemm_nt`,
+///   `gemm_tn_accumulate`, `gemm_tn_overwrite`); pure BLAS contract in `namespace blas`
+/// - `nn.blood`: `Module`, `Layer`, `LayerKind`, `Net`, architecture builders
+/// - `optim.blood`: `Optimizer`, `Sgd`, `Adam`, `TrainConfig`, `TrainReport`, VAE training loops
+/// - `data.blood`: `MnistU8`, `Mnist`, `DataStream`, `BatchRing`, dataset parsers/loaders,
+///   `synthetic_images`
+/// - `vae.blood`: `Config`, `Arch`, `PosteriorKind`, `LikelihoodKind`, `NoiseKind`,
+///   `HiddenActivation`, `Activation`, `Model`, ELBO/generate APIs
+/// - `lowering/im2col.blood`: `im2col_nchw`, `col2im_nchw_add`, `nchw_to_rows`, `rows_to_nchw`
+/// - `lowering/attention.blood`: `MhaConfig`, `MhaModel`, `MhaWorkspace`, softmax variants,
+///   `mha_loss`, `mha_backward`, `mha_adam_step`, `mha_train_step`, `det_inputs`
+///
+/// The opt-in FFI provider (CBLAS/Accelerate) is deliberately outside this package under
+/// `backends/accelerate` (`tensorblood.accelerate`), behind `allow_ffi: true`.
+namespace tensorblood;
+
+/// Library version string.
+pub const VERSION: str = "0.1.0";
+
+/// Numeric agreement report returned by [[check_backend_parity]].
+@derive(Copy)
+pub struct ParityReport {
+    pub max_abs: f32,
+    pub max_rel: f32,
+    pub l2_rel: f32,
+    pub elements: u64,
+    pub tolerance: f32,
+    pub passed: bool,
+}
+
+/// Compares the portable `GemmBackend.Pure` GEMM against `GemmBackend.Cblas` (the currently
+/// wired `blas.Blas` provider) on the same `[m,k] @ [k,n]` inputs. With a pure provider supplied
+/// this is a pure self-consistency check; inside `tensorblood.accelerate` the provider is native
+/// CBLAS/Accelerate, so this becomes the cross-backend oracle. No FFI is referenced here.
+pub fn check_backend_parity(
+    m: u64,
+    n: u64,
+    k: u64,
+    a: [f32],
+    b: [f32],
+    tolerance: f32,
+) -> ParityReport needs { std.tasks.Tasks, blas.Blas } {
+    assert a.len() == m * k && b.len() == k * n
+    let pure: Vec<f32> = Vec.filled<f32>(m * n, 0.0f32)
+    let alt: Vec<f32> = Vec.filled<f32>(m * n, 0.0f32)
+    let mut_pa: Vec<f32> = []
+    let mut_pb: Vec<f32> = []
+    gemm_nn(m, n, k, a, b, mut pure, GemmBackend.Pure, mut mut_pa, mut mut_pb)
+    let mut_aa: Vec<f32> = []
+    let mut_ab: Vec<f32> = []
+    gemm_nn(m, n, k, a, b, mut alt, GemmBackend.Cblas, mut mut_aa, mut mut_ab)
+    let max_abs: f32 = 0.0f32
+    let max_rel: f32 = 0.0f32
+    let err_sq: f32 = 0.0f32
+    let ref_sq: f32 = 0.0f32
+    for i in 0..m * n {
+        let d = (alt[i] - pure[i]).abs()
+        if d > max_abs { max_abs = d }
+        let denom = pure[i].abs()
+        let rel = if denom > 1e-12f32 { d / denom } else { d }
+        if rel > max_rel { max_rel = rel }
+        err_sq += d * d
+        ref_sq += pure[i] * pure[i]
+    }
+    let l2_rel = if ref_sq > 0.0f32 { std.f32.sqrt(err_sq / ref_sq) } else { std.f32.sqrt(err_sq) }
+    ParityReport {
+        max_abs,
+        max_rel,
+        l2_rel,
+        elements: m * n,
+        tolerance,
+        passed: max_abs <= tolerance || max_rel <= tolerance,
+    }
+}

@@ -1,0 +1,23 @@
+/// Accelerate adapter helpers: native CBLAS provider is applied only inside this package's
+/// explicit FFI boundary, and `check_parity` compares it against the pure packed oracle.
+namespace tensorblood.accelerate;
+
+/// Parses a user backend switch inside the accelerated package (`cblas` opt-in, otherwise pure).
+pub fn backend_from_switch(name: str) -> tensorblood.GemmBackend {
+    if name == "cblas" { tensorblood.GemmBackend.Cblas } else { tensorblood.GemmBackend.Pure }
+}
+
+/// Runs the shared pure-vs-provider GEMM parity oracle with this package's `Sys`/`Live` wiring
+/// provided locally. Callers still need `std.tasks.Tasks`; no FFI service escapes this package.
+pub fn check_parity(
+    m: u64,
+    n: u64,
+    k: u64,
+    a: [f32],
+    b: [f32],
+    tolerance: f32,
+) -> tensorblood.ParityReport needs { tensorblood.accelerate.Sys, std.tasks.Tasks } {
+    provide { Live } {
+        tensorblood.check_backend_parity(m, n, k, a, b, tolerance)
+    }
+}

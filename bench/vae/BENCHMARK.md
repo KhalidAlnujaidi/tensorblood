@@ -36,7 +36,7 @@ numbers from earlier ad-hoc development runs are intentionally not quoted as ben
   noted; CIFAR-10 and CIFAR-100 N=3 after one warm-up
 - **Backends:**
   - **Blood pure:** portable packed `f32x8` GEMM, no FFI calls
-  - **Blood + Accelerate:** opt-in `VAE_BACKEND=cblas` via canonical `blas.cblas.Live`
+  - **Blood + Accelerate:** opt-in `VAE_BACKEND=cblas` via opt-in `tensorblood.accelerate.Live`
     (Apple Accelerate on macOS, OpenBLAS on Linux); trusted native FFI, not sandboxed
   - **PyTorch:** notebook-equivalent CPU implementation using PyTorch's native backend
 
@@ -292,7 +292,7 @@ Pareto reading:
 | RNG / weights | Blood pure and Blood+CBLAS use the same Blood RNG and weights: identical losses and held-out losses | PyTorch uses an independent PyTorch initialization/RNG; full-run loss drift (MNIST 0.0096 train, 0.189 heldout; CIFAR ~20 train) is initialization/RNG drift, not deterministic parity. The 26 parity tests provide deterministic numerical verification. CIFAR-100 uses independent RNG too; loss levels are not a quality comparison between dataset classes. |
 | Historical runs | no earlier single-run numbers are used as deltas or claims | all ratios above are computed from this campaign’s medians; host load varied, shown by primary IQRs |
 | FLOPs | GEMM-only formula documented above, FMA=2, eval excluded | activation/KL/Adam/transcendental costs are not included in GFLOPS; CIFAR conv FLOPs are not expressed as GEMM GFLOPS |
-| FFI trust boundary | Blood+CBLAS links trusted native Accelerate/OpenBLAS through `pkg/blas/cblas` with `allow_ffi: true`; pure path makes no FFI calls | trusted native code runs with host privileges, is not sandboxed, and is opt-in; CBLAS results are Apple/Linux-native backend results, not portable Blood claims |
+| FFI trust boundary | Blood+CBLAS links trusted native Accelerate/OpenBLAS through `backends/accelerate` (`tensorblood.accelerate`) with `allow_ffi: true`; pure path makes no FFI calls | trusted native code runs with host privileges, is not sandboxed, and is opt-in; CBLAS results are Apple/Linux-native backend results, not portable Blood claims |
 | CIFAR stress | actual CIFAR-10 binary batches and CIFAR-100 binary batches (`train.bin`/`test.bin`), subsets 1,024/256 or 4,096/256; PyTorch model matched at 16,599 parameters | STL-10 skip reason above; CIFAR runs are stress contrasts, not full-dataset convergence claims. CIFAR-100 full 50,000-row dataset is not run; label sets differ but VAE labels are ignored, so tensor compute is matched. |
 | PyTorch loss print | corrected 600-batch average used; PyTorch report also had the notebook’s 599 divisor print bug | corrected loss is reported consistently for both |
 
@@ -357,10 +357,8 @@ benchmark documentation/results data.
 ```sh
 blood check bench/vae/
 blood lint bench/vae/
-BLOOD_THREADS=1 blood test --engine native bench/vae/behavior_tests.blood bench/vae/layers_tests.blood \
-  bench/vae/model_tests.blood bench/vae/train_tests.blood bench/vae/fullcov_tests.blood
-BLOOD_THREADS=4 blood test --engine native bench/vae/behavior_tests.blood bench/vae/layers_tests.blood \
-  bench/vae/model_tests.blood bench/vae/train_tests.blood bench/vae/fullcov_tests.blood
+BLOOD_THREADS=1 blood test --engine native tests/vae_parity_tests.blood tests/primitives_tests.blood
+BLOOD_THREADS=4 blood test --engine native tests/vae_parity_tests.blood tests/primitives_tests.blood
 ```
 
 ---
@@ -377,7 +375,7 @@ intact as historical records. Raw per-run logs for this upgrade live under
 - **Strided tensor views and layout metadata** (`tensor.blood`): explicit `Shape`, `Strides`,
   offset, contiguity/bounds checks, zero-copy `Tensor.view`, `slice`, `narrow`, `permute`,
   `transpose`, `TensorView.reshape` (contiguous), and materialization via `to_tensor`.
-- **Mmap-backed streaming loader** (`data.blood`, `train.blood`): `CifarStream` maps the binary
+- **Mmap-backed streaming loader** (`data.blood`, `train.blood`): `DataStream` maps the binary
   file read-only with lazy page faults (`std.sys.Fs.mmap_ro_os`), `BatchRing` reuses one batch
   tensor, and `fill_batch`/`fill_indexed_batch` read records directly into it. The old eager
   loaders remain as `load_cifar*_bin_eager` and `VAE_LOADER=eager` for before/after comparison;
@@ -473,17 +471,15 @@ is independent of that.
 ### Verification for this upgrade
 
 Original 26 parity tests remain unchanged and pass at both worker counts; new
-`bench/vae/primitives_tests.blood` adds 7 tests (views, im2col/col2im, pure/CBLAS lowered conv,
+`tests/primitives_tests.blood` adds 7 tests (views, im2col/col2im, pure/CBLAS lowered conv,
 no_grad, fused helpers, streaming loader slices, stream RNG). `blood check`, `blood lint`, and
 thin-LTO release build pass.
 
 ```sh
 # Existing 26 parity tests
-BLOOD_THREADS=1 blood test --engine native bench/vae/behavior_tests.blood bench/vae/layers_tests.blood \
-  bench/vae/model_tests.blood bench/vae/train_tests.blood bench/vae/fullcov_tests.blood
-BLOOD_THREADS=4 blood test --engine native bench/vae/behavior_tests.blood bench/vae/layers_tests.blood \
-  bench/vae/model_tests.blood bench/vae/train_tests.blood bench/vae/fullcov_tests.blood
+BLOOD_THREADS=1 blood test --engine native tests/vae_parity_tests.blood tests/primitives_tests.blood
+BLOOD_THREADS=4 blood test --engine native tests/vae_parity_tests.blood tests/primitives_tests.blood
 # New primitive/parity tests
-BLOOD_THREADS=1 blood test --engine native bench/vae/primitives_tests.blood
-BLOOD_THREADS=4 blood test --engine native bench/vae/primitives_tests.blood
+BLOOD_THREADS=1 blood test --engine native tests/primitives_tests.blood
+BLOOD_THREADS=4 blood test --engine native tests/primitives_tests.blood
 ```

@@ -1,0 +1,40 @@
+/// `tensorblood.accelerate`: opt-in native CBLAS/Accelerate FFI adapter for `tensorblood`.
+///
+/// Trust boundary: `ffi` links trusted native C/Fortran code (Apple Accelerate on macOS, OpenBLAS
+/// on Linux) executing with host process privileges; Blood does not sandbox it. Consumers must
+/// explicitly opt in with `Dep { name: "tensorblood.accelerate", allow_ffi: true }` and wire
+/// `provide { tensorblood.accelerate.Sys, tensorblood.accelerate.Live }` at an authorized root.
+/// The root `tensorblood` package stays zero-FFI and never depends on this package.
+Package {
+    name: "tensorblood.accelerate"
+    version: "0.1.0"
+    src: "."
+    caps: [.Fs, .Scheduler]
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "tensorblood", caps: [.Fs, .Scheduler] }]
+    ffi: Ffi {
+        symbols: [
+            "cblas_sdot",
+            "cblas_ddot",
+            "cblas_saxpy",
+            "cblas_daxpy",
+            "cblas_sscal",
+            "cblas_dscal",
+            "cblas_snrm2",
+            "cblas_dnrm2",
+            "cblas_sgemv",
+            "cblas_dgemv",
+            "cblas_sgemm",
+            "cblas_dgemm",
+        ]
+        macos: Link {
+            frameworks: ["Accelerate"]
+        }
+        linux: Link {
+            libs: ["openblas"]
+        }
+    }
+    batches: [
+        Batch { name: "tensorblood.accelerate", include: ["backends/accelerate/*.blood"], exclude: ["backends/accelerate/*_tests.blood"] }
+    ]
+}

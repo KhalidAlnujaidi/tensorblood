@@ -1,0 +1,27 @@
+/// Element type metadata for tensorblood's CPU-only v0.1 surface.
+namespace tensorblood;
+
+/// Scalar element types supported by the public data and tensor APIs.
+/// Compute kernels currently operate on `F32`; `U8` is the raw image/label storage type used by
+/// the streaming dataset loaders and is converted to normalized `F32` batches by `src/data.blood`.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum DType {
+    F32
+    U8
+}
+
+/// Size of one element in bytes.
+pub fn DType.byte_size(d: DType) -> u64 {
+    match d {
+        DType.F32 => 4u64,
+        DType.U8 => 1u64,
+    }
+}
+
+/// Stable short name for diagnostics and summaries.
+pub fn DType.name(d: DType) -> str {
+    match d {
+        DType.F32 => "f32",
+        DType.U8 => "u8",
+    }
+}

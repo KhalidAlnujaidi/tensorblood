@@ -1,0 +1,430 @@
+/// Native CPU-only Multi-Head Self-Attention forward/backward kernels for `bench/attn`.
+/// Logical projections are Q/K/V/O; Q/K/V share one concatenated `[3D, D]` linear weight
+/// (rows `[Q; K; V]`) so forward/dX/dW are single GEMMs through the same portable/CBLAS
+/// dispatcher in `src/backend.blood`. All buffers live in `MhaWorkspace` and are reused
+/// across training and eval steps; no allocation occurs inside a step loop.
+namespace tensorblood;
+
+@derive(Copy, std.Eq)
+pub enum SoftmaxMode {
+    Unfused
+    Online
+}
+
+@derive(Copy)
+pub struct MhaConfig {
+    pub batch: u64,
+    pub heads: u64,
+    pub head_dim: u64,
+    pub seq: u64,
+    pub causal: bool,
+    pub softmax: SoftmaxMode,
+}
+
+pub fn MhaConfig.dim(c: MhaConfig) -> u64 {
+    c.heads * c.head_dim
+}
+
+pub fn MhaConfig.tokens(c: MhaConfig) -> u64 {
+    c.batch * c.seq
+}
+
+pub fn MhaConfig.three_dim(c: MhaConfig) -> u64 {
+    3u64 * c.dim()
+}
+
+/// One dense linear parameter with gradients and Adam moments; weights are row-major `[out,in]`.
+pub struct LinearParam {
+    pub w: Vec<f32>,
+    pub b: Vec<f32>,
+    pub gw: Vec<f32>,
+    pub gb: Vec<f32>,
+    pub mw: Vec<f32>,
+    pub vw: Vec<f32>,
+    pub mb: Vec<f32>,
+    pub vb: Vec<f32>,
+}
+
+pub fn LinearParam.new(out_dim: u64, in_dim: u64) -> LinearParam {
+    let wn = out_dim * in_dim
+    LinearParam {
+        w: Vec.filled<f32>(wn, 0.0f32),
+        b: Vec.filled<f32>(out_dim, 0.0f32),
+        gw: Vec.filled<f32>(wn, 0.0f32),
+        gb: Vec.filled<f32>(out_dim, 0.0f32),
+        mw: Vec.filled<f32>(wn, 0.0f32),
+        vw: Vec.filled<f32>(wn, 0.0f32),
+        mb: Vec.filled<f32>(out_dim, 0.0f32),
+        vb: Vec.filled<f32>(out_dim, 0.0f32),
+    }
+}
+
+pub struct MhaModel {
+    pub config: MhaConfig,
+    /// Concatenated Q/K/V projection: `[3D, D]` weight, `[3D]` bias; rows `[Q; K; V]`.
+    pub qkv: LinearParam,
+    pub o: LinearParam,
+    pub adam_step: u64,
+}
+
+priv fn fill_det_vec(mut v: Vec<f32>, start: u64, scale: f32) -> u64 {
+    let k = start
+    for elem in mut v {
+        elem = det_value(k) * scale
+        k += 1u64
+    }
+    k
+}
+
+/// Deterministic model initialization continuing a shared counter; returns the next counter value.
+/// Param order: qkv.w, qkv.b, o.w, o.b (all scaled by 4.0).
+pub fn MhaModel.new_det_from(config: MhaConfig, start: u64) -> (MhaModel, u64) {
+    let d = config.dim()
+    let three_d = config.three_dim()
+    let qkv = LinearParam.new(three_d, d)
+    let o = LinearParam.new(d, d)
+    let k = start
+    k = fill_det_vec(mut qkv.w, k, 4.0f32)
+    k = fill_det_vec(mut qkv.b, k, 4.0f32)
+    k = fill_det_vec(mut o.w, k, 4.0f32)
+    k = fill_det_vec(mut o.b, k, 4.0f32)
+    let model = MhaModel { config, qkv, o, adam_step: 0u64 }
+    (model, k)
+}
+
+pub fn MhaModel.param_count(m: MhaModel) -> u64 {
+    m.qkv.w.len() + m.qkv.b.len() + m.o.w.len() + m.o.b.len()
+}
+
+/// Reusable workspace for all activations, scores/probabilities, and gradients.
+pub struct MhaWorkspace {
+    pub backend: GemmBackend,
+    pub packed_a: Vec<f32>,
+    pub packed_b: Vec<f32>,
+    /// QKV projection output, then overwritten per-head with dQKV gradients in backward.
+    pub qkv: Vec<f32>,
+    pub context: Vec<f32>,
+    /// O projection output, then overwritten with dOut in backward.
+    pub out: Vec<f32>,
+    pub dcontext: Vec<f32>,
+    pub dx: Vec<f32>,
+    priv probs: Vec<f32>,
+    priv mat_a: Vec<f32>,
+    priv head_q: Vec<f32>,
+    priv head_k: Vec<f32>,
+    priv head_v: Vec<f32>,
+    priv head_out: Vec<f32>,
+    priv head_dout: Vec<f32>,
+    priv head_dq: Vec<f32>,
+    priv head_dk: Vec<f32>,
+    priv head_dv: Vec<f32>,
+}
+
+pub fn MhaWorkspace.new(config: MhaConfig, backend: GemmBackend) -> MhaWorkspace {
+    let d = config.dim()
+    let hd = config.heads * config.head_dim
+    assert hd == d
+    let m = config.tokens()
+    let s = config.seq
+    let hd_elems = s * config.head_dim
+    MhaWorkspace {
+        backend,
+        packed_a: [],
+        packed_b: [],
+        qkv: Vec.filled<f32>(m * config.three_dim(), 0.0f32),
+        context: Vec.filled<f32>(m * d, 0.0f32),
+        out: Vec.filled<f32>(m * d, 0.0f32),
+        dcontext: Vec.filled<f32>(m * d, 0.0f32),
+        dx: Vec.filled<f32>(m * d, 0.0f32),
+        probs: Vec.filled<f32>(config.batch * config.heads * s * s, 0.0f32),
+        mat_a: Vec.filled<f32>(s * s, 0.0f32),
+        head_q: Vec.filled<f32>(hd_elems, 0.0f32),
+        head_k: Vec.filled<f32>(hd_elems, 0.0f32),
+        head_v: Vec.filled<f32>(hd_elems, 0.0f32),
+        head_out: Vec.filled<f32>(hd_elems, 0.0f32),
+        head_dout: Vec.filled<f32>(hd_elems, 0.0f32),
+        head_dq: Vec.filled<f32>(hd_elems, 0.0f32),
+        head_dk: Vec.filled<f32>(hd_elems, 0.0f32),
+        head_dv: Vec.filled<f32>(hd_elems, 0.0f32),
+    }
+}
+
+/// Baseline unfused row-wise causal softmax, in place on raw GEMM scores `[S,S]`.
+/// Pass 1 finds row max, pass 2 computes exp and sum, pass 3 writes normalized probabilities
+/// (masked upper triangle j > i is written as exact 0).
+pub fn softmax_causal_unfused(mut scores: [f32], s: u64, causal: bool, scale: f32) {
+    assert scores.len() == s * s
+    for i in 0..s {
+        let base = i * s
+        let limit = if causal { i + 1u64 } else { s }
+        let maxv = scores[base] * scale
+        for j in 1u64..limit {
+            let v = scores[base + j] * scale
+            if v > maxv { maxv = v }
+        }
+        let sum: f32 = 0.0f32
+        for j in 0..limit {
+            let e = std.f32.exp(scores[base + j] * scale - maxv)
+            scores[base + j] = e
+            sum += e
+        }
+        for j in limit..s { scores[base + j] = 0.0f32 }
+        let inv = 1.0f32 / sum
+        for j in 0..limit { scores[base + j] *= inv }
+    }
+}
+
+/// Online row-normalizer variant: one streaming max/sum reduction pass updates the running
+/// normalizer (`sum = sum*exp(old_max-new_max)+...`) then one materialization pass writes
+/// normalized probabilities. This is online row softmax, not blockwise FlashAttention; it still
+/// stores P for backward so the reduction overhead difference is directly measurable.
+pub fn softmax_causal_online(mut scores: [f32], s: u64, causal: bool, scale: f32) {
+    assert scores.len() == s * s
+    for i in 0..s {
+        let base = i * s
+        let limit = if causal { i + 1u64 } else { s }
+        let maxv = scores[base] * scale
+        let sum = 1.0f32
+        for j in 1u64..limit {
+            let v = scores[base + j] * scale
+            if v > maxv {
+                sum = sum * std.f32.exp(maxv - v) + 1.0f32
+                maxv = v
+            } else {
+                sum += std.f32.exp(v - maxv)
+            }
+        }
+        let inv = 1.0f32 / sum
+        for j in 0..limit {
+            scores[base + j] = std.f32.exp(scores[base + j] * scale - maxv) * inv
+        }
+        for j in limit..s { scores[base + j] = 0.0f32 }
+    }
+}
+
+pub fn softmax_dispatch(mut scores: [f32], s: u64, causal: bool, scale: f32, mode: SoftmaxMode) {
+    match mode {
+        SoftmaxMode.Unfused => softmax_causal_unfused(mut scores, s, causal, scale),
+        SoftmaxMode.Online => softmax_causal_online(mut scores, s, causal, scale),
+    }
+}
+
+pub fn mse_loss(pred: [f32], target: [f32]) -> f32 {
+    assert pred.len() == target.len() && pred.len() > 0u64
+    let sum: f32 = 0.0f32
+    for i in 0..pred.len() {
+        let d = pred[i] - target[i]
+        sum += d * d
+    }
+    sum / pred.len().to_f32()
+}
+
+priv fn reduce_rows_to_bias(src: [f32], rows: u64, cols: u64, mut gb: [f32]) {
+    assert src.len() == rows * cols && gb.len() == cols
+    for c in 0..cols {
+        let sum: f32 = 0.0f32
+        for r in 0..rows { sum += src[r * cols + c] }
+        gb[c] = sum
+    }
+}
+
+/// MHA forward + MSE loss. When `record=true`, stores all per-head probabilities for backward;
+/// when `record=false` (no_grad eval), reuses one `[S,S]` score buffer per head.
+pub fn mha_loss(
+    mut ws: MhaWorkspace,
+    model: MhaModel,
+    x: [f32],
+    target: [f32],
+    record: bool,
+) -> f32 needs { std.tasks.Tasks, blas.Blas } {
+    let cfg = model.config
+    let b = cfg.batch
+    let h = cfg.heads
+    let dh = cfg.head_dim
+    let s = cfg.seq
+    let d = cfg.dim()
+    let three_d = cfg.three_dim()
+    let m = cfg.tokens()
+    assert x.len() == m * d && target.len() == m * d
+    gemm_nt(m, three_d, d, x, model.qkv.w, mut ws.qkv, model.qkv.b, ws.backend, mut ws.packed_a, mut ws.packed_b)
+    let scale = 1.0f32 / std.f32.sqrt(dh.to_f32())
+    for bi in 0..b {
+        for hi in 0..h {
+            for si in 0..s {
+                let src = (bi * s + si) * three_d + hi * dh
+                let dst = si * dh
+                for j in 0..dh {
+                    ws.head_q[dst + j] = ws.qkv[src + j]
+                    ws.head_k[dst + j] = ws.qkv[src + d + j]
+                    ws.head_v[dst + j] = ws.qkv[src + 2u64 * d + j]
+                }
+            }
+            if record {
+                let base = (bi * h + hi) * s * s
+                let probs = ws.probs.items.slice_mut(base, base + s * s)
+                gemm_nt(s, s, dh, ws.head_q, ws.head_k, mut probs, [], ws.backend, mut ws.packed_a, mut ws.packed_b)
+                softmax_dispatch(mut probs, s, cfg.causal, scale, cfg.softmax)
+                gemm_nn(s, dh, s, probs, ws.head_v, mut ws.head_out, ws.backend, mut ws.packed_a, mut ws.packed_b)
+            } else {
+                gemm_nt(s, s, dh, ws.head_q, ws.head_k, mut ws.mat_a, [], ws.backend, mut ws.packed_a, mut ws.packed_b)
+                softmax_dispatch(mut ws.mat_a, s, cfg.causal, scale, cfg.softmax)
+                gemm_nn(s, dh, s, ws.mat_a, ws.head_v, mut ws.head_out, ws.backend, mut ws.packed_a, mut ws.packed_b)
+            }
+            for si in 0..s {
+                let dst = (bi * s + si) * d + hi * dh
+                let src = si * dh
+                for j in 0..dh { ws.context[dst + j] = ws.head_out[src + j] }
+            }
+        }
+    }
+    gemm_nt(m, d, d, ws.context, model.o.w, mut ws.out, model.o.b, ws.backend, mut ws.packed_a, mut ws.packed_b)
+    mse_loss(ws.out, target)
+}
+
+/// Full MHA backward for dQKV/dW/dX plus MSE dOut; overwrites all parameter gradients and dX
+/// (single-batch training step; no gradient accumulation). Returns the MSE loss computed before
+/// overwriting `out` with dOut.
+pub fn mha_backward(
+    mut ws: MhaWorkspace,
+    mut model: MhaModel,
+    x: [f32],
+    target: [f32],
+) -> f32 needs { std.tasks.Tasks, blas.Blas } {
+    let cfg = model.config
+    let b = cfg.batch
+    let h = cfg.heads
+    let dh = cfg.head_dim
+    let s = cfg.seq
+    let d = cfg.dim()
+    let three_d = cfg.three_dim()
+    let m = cfg.tokens()
+    assert x.len() == m * d && target.len() == m * d
+    let inv_elems = 1.0f32 / (m * d).to_f32()
+    let loss_sum: f32 = 0.0f32
+    for i in 0..m * d {
+        let diff = ws.out[i] - target[i]
+        loss_sum += diff * diff
+        ws.out[i] = 2.0f32 * diff * inv_elems
+    }
+    let loss = loss_sum * inv_elems
+
+    // O projection backward: dWo = dOut^T @ context; dbo = sum_rows(dOut); dContext = dOut @ Wo.
+    gemm_tn_overwrite(d, d, m, ws.out, ws.context, mut model.o.gw, ws.backend, mut ws.packed_a, mut ws.packed_b)
+    reduce_rows_to_bias(ws.out, m, d, mut model.o.gb)
+    gemm_nn(m, d, d, ws.out, model.o.w, mut ws.dcontext, ws.backend, mut ws.packed_a, mut ws.packed_b)
+
+    let scale = 1.0f32 / std.f32.sqrt(dh.to_f32())
+    for bi in 0..b {
+        for hi in 0..h {
+            // Gather Q/K/V projection rows and dContext head slice into reusable head scratch.
+            for si in 0..s {
+                let src_qkv = (bi * s + si) * three_d + hi * dh
+                let dst = si * dh
+                let src_dc = (bi * s + si) * d + hi * dh
+                for j in 0..dh {
+                    ws.head_q[dst + j] = ws.qkv[src_qkv + j]
+                    ws.head_k[dst + j] = ws.qkv[src_qkv + d + j]
+                    ws.head_v[dst + j] = ws.qkv[src_qkv + 2u64 * d + j]
+                    ws.head_dout[dst + j] = ws.dcontext[src_dc + j]
+                }
+            }
+            let pbase = (bi * h + hi) * s * s
+            let probs = ws.probs.view_of()[pbase..pbase + s * s]
+            // dV = P^T @ dO
+            gemm_tn_overwrite(s, dh, s, probs, ws.head_dout, mut ws.head_dv, ws.backend, mut ws.packed_a, mut ws.packed_b)
+            // dP = dO @ V^T
+            gemm_nt(s, s, dh, ws.head_dout, ws.head_v, mut ws.mat_a, [], ws.backend, mut ws.packed_a, mut ws.packed_b)
+            // dScore = P*(dP - rowsum(P*dP))*scale, overwriting mat_a.
+            for i in 0..s {
+                let row = i * s
+                let dot: f32 = 0.0f32
+                for j in 0..s { dot += probs[row + j] * ws.mat_a[row + j] }
+                for j in 0..s {
+                    ws.mat_a[row + j] = probs[row + j] * (ws.mat_a[row + j] - dot) * scale
+                }
+            }
+            // dQ = dScore @ K; dK = dScore^T @ Q
+            gemm_nn(s, dh, s, ws.mat_a, ws.head_k, mut ws.head_dq, ws.backend, mut ws.packed_a, mut ws.packed_b)
+            gemm_tn_overwrite(s, dh, s, ws.mat_a, ws.head_q, mut ws.head_dk, ws.backend, mut ws.packed_a, mut ws.packed_b)
+            // Overwrite this head's QKV columns with gradients (disjoint across heads).
+            for si in 0..s {
+                let dst_qkv = (bi * s + si) * three_d + hi * dh
+                let src = si * dh
+                for j in 0..dh {
+                    ws.qkv[dst_qkv + j] = ws.head_dq[src + j]
+                    ws.qkv[dst_qkv + d + j] = ws.head_dk[src + j]
+                    ws.qkv[dst_qkv + 2u64 * d + j] = ws.head_dv[src + j]
+                }
+            }
+        }
+    }
+
+    // QKV projection backward: dW = dQKV^T @ X, db = sum_rows(dQKV), dX = dQKV @ Wqkv.
+    gemm_tn_overwrite(three_d, d, m, ws.qkv, x, mut model.qkv.gw, ws.backend, mut ws.packed_a, mut ws.packed_b)
+    reduce_rows_to_bias(ws.qkv, m, three_d, mut model.qkv.gb)
+    gemm_nn(m, d, three_d, ws.qkv, model.qkv.w, mut ws.dx, ws.backend, mut ws.packed_a, mut ws.packed_b)
+    loss
+}
+
+priv fn adam_vec(mut values: Vec<f32>, mut first: Vec<f32>, mut second: Vec<f32>, gradients: [f32], step_size: f32, bc2_sqrt: f32) {
+    let om1 = 1.0f32 - 0.9f32
+    let om2 = 1.0f32 - 0.999f32
+    for i in 0..values.len() {
+        let g = gradients[i]
+        first[i] = 0.9f32 * first[i] + om1 * g
+        second[i] = 0.999f32 * second[i] + om2 * g * g
+        let denom = std.f32.sqrt(second[i]) / bc2_sqrt + 1e-8f32
+        values[i] -= step_size * first[i] / denom
+    }
+}
+
+/// One Adam step (betas 0.9/0.999, eps 1e-8, no weight decay) over all MHA parameters.
+pub fn mha_adam_step(mut model: MhaModel, lr: f32) {
+    model.adam_step += 1u64
+    let t = model.adam_step.to_f32()
+    let bc1 = 1.0f32 - std.f32.pow(0.9f32, t)
+    let bc2 = 1.0f32 - std.f32.pow(0.999f32, t)
+    let step_size = lr / bc1
+    let bc2_sqrt = std.f32.sqrt(bc2)
+    adam_vec(mut model.qkv.w, mut model.qkv.mw, mut model.qkv.vw, model.qkv.gw, step_size, bc2_sqrt)
+    adam_vec(mut model.qkv.b, mut model.qkv.mb, mut model.qkv.vb, model.qkv.gb, step_size, bc2_sqrt)
+    adam_vec(mut model.o.w, mut model.o.mw, mut model.o.vw, model.o.gw, step_size, bc2_sqrt)
+    adam_vec(mut model.o.b, mut model.o.mb, mut model.o.vb, model.o.gb, step_size, bc2_sqrt)
+}
+
+/// One complete training step (forward + backward + Adam) and its loss.
+pub fn mha_train_step(
+    mut ws: MhaWorkspace,
+    mut model: MhaModel,
+    x: [f32],
+    target: [f32],
+    lr: f32,
+) -> f32 needs { std.tasks.Tasks, blas.Blas } {
+    let forward_loss = mha_loss(mut ws, model, x, target, true)
+    let backward_loss = mha_backward(mut ws, mut model, x, target)
+    mha_adam_step(mut model, lr)
+    let _ = backward_loss
+    forward_loss
+}
+
+/// Deterministic input/target vectors matching the external PyTorch oracle initialization order:
+/// model params first (qkv.w, qkv.b, o.w, o.b), then X scaled 32.0, then target scaled 16.0.
+pub fn det_inputs(config: MhaConfig, start: u64) -> (Vec<f32>, Vec<f32>, u64) {
+    let m = config.tokens()
+    let d = config.dim()
+    let x = Vec.filled<f32>(m * d, 0.0f32)
+    let y = Vec.filled<f32>(m * d, 0.0f32)
+    let k = fill_det_vec(mut x, start, 32.0f32)
+    let k2 = fill_det_vec(mut y, k, 16.0f32)
+    (x, y, k2)
+}
+
+impl Module for MhaModel {
+    fn param_count(m: Self) -> u64 { MhaModel.param_count(m) }
+    fn zero_grad(mut m: Self) {
+        for elem in mut m.qkv.gw { elem = 0.0f32 }
+        for elem in mut m.qkv.gb { elem = 0.0f32 }
+        for elem in mut m.o.gw { elem = 0.0f32 }
+        for elem in mut m.o.gb { elem = 0.0f32 }
+    }
+}

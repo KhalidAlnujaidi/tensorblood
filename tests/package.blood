@@ -1,0 +1,14 @@
+/// `tensorblood.tests`: consolidated VAE parity, primitive, MHA parity, and backend parity suites.
+Package {
+    name: "tensorblood.tests"
+    src: "."
+    caps: [.Fs, .Scheduler]
+    test_caps: [.Fs, .Scheduler]
+    deps: [
+        Dep { name: "tensorblood", caps: [.Fs, .Scheduler] },
+        Dep { name: "tensorblood.accelerate", caps: [.Fs, .Scheduler], allow_ffi: true },
+    ]
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["tests/*_tests.blood"] }
+    ]
+}

@@ -1,0 +1,753 @@
+/// Differentiable network layers for the VAE port: Linear, Conv2d, ConvTranspose2d,
+/// AdaptiveAvgPool2d(1,1), nearest Upsample, ReLU, LeakyReLU, and Sigmoid. Each layer owns its weights,
+/// gradients, and Adam moments; forward returns a new tensor and backward accumulates parameter
+/// gradients into the layer while returning the input gradient.
+namespace tensorblood;
+
+/// Minimal module contract shared by layers, sequential nets, and models.
+pub trait Module {
+    fn param_count(m: Self) -> u64;
+    fn zero_grad(mut m: Self);
+}
+
+@derive(Copy)
+pub enum LayerKind {
+    Linear { in_dim: u64, out_dim: u64 }
+    FusedLinear { in_dim: u64, out_dim: u64, activation: HiddenActivation }
+    Conv2d { in_c: u64, out_c: u64, kh: u64, kw: u64, stride: u64, pad: u64 }
+    ConvTranspose2d { in_c: u64, out_c: u64, kh: u64, kw: u64, stride: u64, pad: u64 }
+    AdaptiveAvgPool
+    Upsample { out_h: u64, out_w: u64 }
+    Relu
+}
+
+pub struct Layer {
+    pub kind: LayerKind,
+    pub w: Vec<f32>,
+    pub b: Vec<f32>,
+    pub gw: Vec<f32>,
+    pub gb: Vec<f32>,
+    pub mw: Vec<f32>,
+    pub vw: Vec<f32>,
+    pub mb: Vec<f32>,
+    pub vb: Vec<f32>,
+    priv packed_a: Vec<f32>,
+    priv packed_b: Vec<f32>,
+    priv work_a: Vec<f32>,
+    priv work_b: Vec<f32>,
+    priv work_c: Vec<f32>,
+    priv fresh_grad: bool,
+    priv gemm_backend: GemmBackend,
+}
+
+priv fn zero_vec(n: u64) -> Vec<f32> {
+    Vec.filled<f32>(n, 0.0f32)
+}
+
+priv fn layer_new(kind: LayerKind, w_len: u64, b_len: u64) -> Layer {
+    Layer {
+        kind,
+        w: zero_vec(w_len),
+        b: zero_vec(b_len),
+        gw: zero_vec(w_len),
+        gb: zero_vec(b_len),
+        mw: zero_vec(w_len),
+        vw: zero_vec(w_len),
+        mb: zero_vec(b_len),
+        vb: zero_vec(b_len),
+        packed_a: [],
+        packed_b: [],
+        work_a: [],
+        work_b: [],
+        work_c: [],
+        fresh_grad: false,
+        gemm_backend: GemmBackend.Pure,
+    }
+}
+
+/// Reuses a layer-owned scratch buffer: clears length without dropping capacity, then fills the
+/// requested window with zeros so it can be passed as an exact `[f32]` slice.
+priv fn reset_work(mut v: Vec<f32>, need: u64) {
+    v.clear()
+    for _ in 0..need { v.push(0.0f32) }
+}
+
+pub fn Layer.set_gemm_backend(mut l: Layer, backend: GemmBackend) {
+    l.gemm_backend = backend
+}
+
+pub fn Layer.linear(in_dim: u64, out_dim: u64) -> Layer {
+    layer_new(LayerKind.Linear { in_dim, out_dim }, out_dim * in_dim, out_dim)
+}
+
+pub fn Layer.fused_linear(in_dim: u64, out_dim: u64, activation: HiddenActivation) -> Layer {
+    layer_new(LayerKind.FusedLinear { in_dim, out_dim, activation }, out_dim * in_dim, out_dim)
+}
+
+pub fn Layer.conv2d(in_c: u64, out_c: u64, kh: u64, kw: u64, stride: u64, pad: u64) -> Layer {
+    layer_new(LayerKind.Conv2d { in_c, out_c, kh, kw, stride, pad }, out_c * in_c * kh * kw, out_c)
+}
+
+pub fn Layer.conv_transpose2d(in_c: u64, out_c: u64, kh: u64, kw: u64, stride: u64, pad: u64) -> Layer {
+    layer_new(LayerKind.ConvTranspose2d { in_c, out_c, kh, kw, stride, pad }, in_c * out_c * kh * kw, out_c)
+}
+
+pub fn Layer.adaptive_avg_pool() -> Layer {
+    layer_new(LayerKind.AdaptiveAvgPool, 0u64, 0u64)
+}
+
+pub fn Layer.upsample(out_h: u64, out_w: u64) -> Layer {
+    layer_new(LayerKind.Upsample { out_h, out_w }, 0u64, 0u64)
+}
+
+pub fn Layer.relu() -> Layer {
+    layer_new(LayerKind.Relu, 0u64, 0u64)
+}
+
+/// Number of trainable scalar parameters in this layer (`w.len() + b.len()`).
+pub fn Layer.param_count(l: Layer) -> u64 {
+    l.w.len() + l.b.len()
+}
+
+/// Zeroes all weight/bias gradients and Adam moments (fresh optimizer state at training start).
+pub fn Layer.reset_optimizer(mut l: Layer) {
+    for elem in mut l.gw { elem = 0.0f32 }
+    for elem in mut l.mw { elem = 0.0f32 }
+    for elem in mut l.vw { elem = 0.0f32 }
+    for elem in mut l.gb { elem = 0.0f32 }
+    for elem in mut l.mb { elem = 0.0f32 }
+    for elem in mut l.vb { elem = 0.0f32 }
+}
+
+/// Fills this layer's weight then bias with `det_value` continuing from `start`, returning the next index.
+pub fn Layer.fill_det(mut l: Layer, start: u64) -> u64 {
+    let k: u64 = start
+    for elem in mut l.w { elem = det_value(k); k += 1u64 }
+    for elem in mut l.b { elem = det_value(k); k += 1u64 }
+    k
+}
+
+pub fn Layer.zero_grad(mut l: Layer) {
+    for elem in mut l.gw { elem = 0.0f32 }
+    for elem in mut l.gb { elem = 0.0f32 }
+    l.fresh_grad = false
+}
+
+/// Marks Linear gradients for overwrite on the next backward pass without clearing the arrays.
+/// Other layer kinds retain ordinary zeroing semantics.
+pub fn Layer.zero_grad_lazy(mut l: Layer) {
+    if l.kind is LayerKind.Linear { .. } || l.kind is LayerKind.FusedLinear { .. } {
+        l.fresh_grad = true
+    } else {
+        l.zero_grad()
+    }
+}
+
+priv fn linear_forward_packed(mut l: Layer, x: Tensor, in_dim: u64, out_dim: u64) -> Tensor needs { std.tasks.Tasks, blas.Blas } {
+    assert x.shape.ndim == 2u64
+    assert x.shape.dims[1] == in_dim
+    let rows = x.shape.dims[0]
+    let y = Tensor.zeros(Shape.of2(rows, out_dim))
+    gemm_nt(rows, out_dim, in_dim, x.data, l.w, mut y.data, l.b, l.gemm_backend, mut l.packed_a, mut l.packed_b)
+    y
+}
+
+priv fn hidden_value(activation: HiddenActivation, x: f32) -> f32 {
+    match activation {
+        HiddenActivation.Relu => if x > 0.0f32 { x } else { 0.0f32 },
+        HiddenActivation.LeakyRelu { negative_slope } => if x > 0.0f32 { x } else { negative_slope * x },
+    }
+}
+
+priv fn hidden_derivative(activation: HiddenActivation, output: f32) -> f32 {
+    match activation {
+        HiddenActivation.Relu => if output > 0.0f32 { 1.0f32 } else { 0.0f32 },
+        HiddenActivation.LeakyRelu { negative_slope } => if output > 0.0f32 { 1.0f32 } else { negative_slope },
+    }
+}
+
+priv fn fused_linear_forward_packed(mut l: Layer, x: Tensor, in_dim: u64, out_dim: u64, activation: HiddenActivation) -> Tensor needs { std.tasks.Tasks, blas.Blas } {
+    let y = linear_forward_packed(mut l, x, in_dim, out_dim)
+    for elem in mut y.data { elem = hidden_value(activation, elem) }
+    y
+}
+
+priv fn activation_backward(output: Tensor, dy: Tensor, activation: HiddenActivation) -> Tensor {
+    let scaled = Tensor.zeros(dy.shape)
+    for i in 0..dy.data.len() { scaled.data[i] = dy.data[i] * hidden_derivative(activation, output.data[i]) }
+    scaled
+}
+
+priv fn fused_linear_backward_packed(mut l: Layer, x: Tensor, output: Tensor, dy: Tensor, in_dim: u64, out_dim: u64, activation: HiddenActivation) -> Tensor needs { std.tasks.Tasks, blas.Blas } {
+    let scaled = activation_backward(output, dy, activation)
+    let dx = Tensor.zeros(x.shape)
+    gemm_nn(x.shape.dims[0], in_dim, out_dim, scaled.data, l.w, mut dx.data, l.gemm_backend, mut l.packed_a, mut l.packed_b)
+    linear_weight_backward_packed(mut l, x, scaled, in_dim, out_dim)
+    dx
+}
+
+priv fn fused_linear_weight_backward_packed(mut l: Layer, x: Tensor, output: Tensor, dy: Tensor, in_dim: u64, out_dim: u64, activation: HiddenActivation) needs { std.tasks.Tasks, blas.Blas } {
+    let scaled = activation_backward(output, dy, activation)
+    linear_weight_backward_packed(mut l, x, scaled, in_dim, out_dim)
+}
+
+priv fn linear_weight_backward_packed(mut l: Layer, x: Tensor, dy: Tensor, in_dim: u64, out_dim: u64) needs { std.tasks.Tasks, blas.Blas } {
+    let rows = x.shape.dims[0]
+    if l.fresh_grad {
+        gemm_tn_overwrite(out_dim, in_dim, rows, dy.data, x.data, mut l.gw, l.gemm_backend, mut l.packed_a, mut l.packed_b)
+        for elem in mut l.gb { elem = 0.0f32 }
+    } else {
+        gemm_tn_accumulate(out_dim, in_dim, rows, dy.data, x.data, mut l.gw, l.gemm_backend, mut l.packed_a, mut l.packed_b)
+    }
+    for r in 0..rows {
+        for o in 0..out_dim { l.gb[o] += dy.data[r * out_dim + o] }
+    }
+    l.fresh_grad = false
+}
+
+priv fn linear_backward_packed(mut l: Layer, x: Tensor, dy: Tensor, in_dim: u64, out_dim: u64) -> Tensor needs { std.tasks.Tasks, blas.Blas } {
+    let rows = x.shape.dims[0]
+    assert dy.shape.ndim == 2u64 && dy.shape.dims[0] == rows && dy.shape.dims[1] == out_dim
+    let dx = Tensor.zeros(x.shape)
+    gemm_nn(rows, in_dim, out_dim, dy.data, l.w, mut dx.data, l.gemm_backend, mut l.packed_a, mut l.packed_b)
+    linear_weight_backward_packed(mut l, x, dy, in_dim, out_dim)
+    dx
+}
+
+/// Forward pass for one layer. The input tensor is borrowed; the returned tensor is newly owned.
+pub fn layer_forward(mut l: Layer, x: Tensor) -> Tensor needs { std.tasks.Tasks, blas.Blas } {
+    match l.kind {
+        LayerKind.Linear { in_dim, out_dim } => linear_forward_packed(mut l, x, in_dim, out_dim),
+        LayerKind.FusedLinear { in_dim, out_dim, activation } => fused_linear_forward_packed(mut l, x, in_dim, out_dim, activation),
+        LayerKind.Conv2d { in_c, out_c, kh, kw, stride, pad } => {
+            assert x.shape.ndim == 4u64
+            assert x.shape.dims[1] == in_c
+            let n = x.shape.dims[0]
+            let h = x.shape.dims[2]
+            let w = x.shape.dims[3]
+            let hpad = h + 2u64 * pad
+            let wpad = w + 2u64 * pad
+            let ho = if hpad >= kh { (hpad - kh) / stride + 1u64 } else { 0u64 }
+            let wo = if wpad >= kw { (wpad - kw) / stride + 1u64 } else { 0u64 }
+            let rows_m = n * ho * wo
+            let kdim = in_c * kh * kw
+            reset_work(mut l.work_a, rows_m * kdim)
+            im2col_nchw(x.data, n, in_c, h, w, kh, kw, stride, pad, ho, wo, mut l.work_a)
+            reset_work(mut l.work_b, rows_m * out_c)
+            gemm_nt(rows_m, out_c, kdim, l.work_a, l.w, mut l.work_b, l.b, l.gemm_backend, mut l.packed_a, mut l.packed_b)
+            let y = Tensor.zeros(Shape.of4(n, out_c, ho, wo))
+            rows_to_nchw(l.work_b, n, out_c, ho, wo, mut y.data)
+            y
+        }
+        LayerKind.ConvTranspose2d { in_c, out_c, kh, kw, stride, pad } => {
+            assert x.shape.ndim == 4u64
+            assert x.shape.dims[1] == in_c
+            let n = x.shape.dims[0]
+            let h = x.shape.dims[2]
+            let w = x.shape.dims[3]
+            let ho = if h == 0u64 { 0u64 } else { (h - 1u64) * stride + kh - 2u64 * pad }
+            let wo = if w == 0u64 { 0u64 } else { (w - 1u64) * stride + kw - 2u64 * pad }
+            let rows_m = n * h * w
+            let ncol = out_c * kh * kw
+            reset_work(mut l.work_a, rows_m * in_c)
+            nchw_to_rows(x.data, n, in_c, h, w, mut l.work_a)
+            reset_work(mut l.work_b, rows_m * ncol)
+            gemm_nn(rows_m, ncol, in_c, l.work_a, l.w, mut l.work_b, l.gemm_backend, mut l.packed_a, mut l.packed_b)
+            let y = Tensor.zeros(Shape.of4(n, out_c, ho, wo))
+            y.fill_channel_bias(l.b)
+            col2im_nchw_add(l.work_b, n, out_c, h, w, kh, kw, stride, pad, ho, wo, mut y.data)
+            y
+        }
+        LayerKind.AdaptiveAvgPool => {
+            assert x.shape.ndim == 4u64
+            let n = x.shape.dims[0]
+            let c = x.shape.dims[1]
+            let h = x.shape.dims[2]
+            let w = x.shape.dims[3]
+            let y = Tensor.zeros(Shape.of4(n, c, 1u64, 1u64))
+            let inv = 1.0f32 / (h * w).to_f32()
+            for ni in 0..n {
+                for ci in 0..c {
+                    let acc: f32 = 0.0f32
+                    let base = (ni * c + ci) * h * w
+                    for i in 0..h * w { acc += x.data[base + i] }
+                    y.data[ni * c + ci] = acc * inv
+                }
+            }
+            y
+        }
+        LayerKind.Upsample { out_h, out_w } => {
+            assert x.shape.ndim == 4u64
+            let n = x.shape.dims[0]
+            let c = x.shape.dims[1]
+            let h = x.shape.dims[2]
+            let w = x.shape.dims[3]
+            let y = Tensor.zeros(Shape.of4(n, c, out_h, out_w))
+            for ni in 0..n {
+                for ci in 0..c {
+                    let in_base = (ni * c + ci) * h * w
+                    let out_base = (ni * c + ci) * out_h * out_w
+                    for oh in 0..out_h {
+                        let ih = (oh * h) / out_h
+                        for ow in 0..out_w {
+                            let iw = (ow * w) / out_w
+                            y.data[out_base + oh * out_w + ow] = x.data[in_base + ih * w + iw]
+                        }
+                    }
+                }
+            }
+            y
+        }
+        LayerKind.Relu => {
+            let y = Tensor.zeros(x.shape)
+            for i in 0..x.data.len() {
+                let v = x.data[i]
+                y.data[i] = if v > 0.0f32 { v } else { 0.0f32 }
+            }
+            y
+        }
+    }
+}
+
+/// Lowered Conv2d backward: dW via tn GEMM, bias via fused channel reduction, and optional dX
+/// via nn GEMM + col2im. `need_dx=false` skips the dX GEMM/col2im for root encoder layers.
+priv fn conv2d_backward_core(
+    mut l: Layer,
+    x: Tensor,
+    dy: Tensor,
+    in_c: u64,
+    out_c: u64,
+    kh: u64,
+    kw: u64,
+    stride: u64,
+    pad: u64,
+    need_dx: bool,
+) -> Tensor needs { std.tasks.Tasks, blas.Blas } {
+    let n = x.shape.dims[0]
+    let h = x.shape.dims[2]
+    let w = x.shape.dims[3]
+    let ho = dy.shape.dims[2]
+    let wo = dy.shape.dims[3]
+    let rows_m = n * ho * wo
+    let kdim = in_c * kh * kw
+    reset_work(mut l.work_b, rows_m * out_c)
+    nchw_to_rows(dy.data, n, out_c, ho, wo, mut l.work_b)
+    reset_work(mut l.work_a, rows_m * kdim)
+    im2col_nchw(x.data, n, in_c, h, w, kh, kw, stride, pad, ho, wo, mut l.work_a)
+    gemm_tn_accumulate(out_c, kdim, rows_m, l.work_b, l.work_a, mut l.gw, l.gemm_backend, mut l.packed_a, mut l.packed_b)
+    reduce_channel_bias_grad(dy.data, n, out_c, ho * wo, mut l.gb, true)
+    if !need_dx { return Tensor.zeros(Shape.of1(0u64)) }
+    reset_work(mut l.work_c, rows_m * kdim)
+    gemm_nn(rows_m, kdim, out_c, l.work_b, l.w, mut l.work_c, l.gemm_backend, mut l.packed_a, mut l.packed_b)
+    let dx = Tensor.zeros(x.shape)
+    col2im_nchw_add(l.work_c, n, in_c, ho, wo, kh, kw, stride, pad, h, w, mut dx.data)
+    dx
+}
+
+/// Lowered ConvTranspose2d backward: gather dcols with im2col, dW via tn GEMM, dX via nt GEMM and
+/// transpose back to NCHW.
+priv fn conv_transpose_backward_core(
+    mut l: Layer,
+    x: Tensor,
+    dy: Tensor,
+    in_c: u64,
+    out_c: u64,
+    kh: u64,
+    kw: u64,
+    stride: u64,
+    pad: u64,
+    need_dx: bool,
+) -> Tensor needs { std.tasks.Tasks, blas.Blas } {
+    let n = x.shape.dims[0]
+    let h = x.shape.dims[2]
+    let w = x.shape.dims[3]
+    let ho = dy.shape.dims[2]
+    let wo = dy.shape.dims[3]
+    let rows_m = n * h * w
+    let ncol = out_c * kh * kw
+    reset_work(mut l.work_b, rows_m * ncol)
+    im2col_nchw(dy.data, n, out_c, ho, wo, kh, kw, stride, pad, h, w, mut l.work_b)
+    reset_work(mut l.work_a, rows_m * in_c)
+    nchw_to_rows(x.data, n, in_c, h, w, mut l.work_a)
+    gemm_tn_accumulate(in_c, ncol, rows_m, l.work_a, l.work_b, mut l.gw, l.gemm_backend, mut l.packed_a, mut l.packed_b)
+    reduce_channel_bias_grad(dy.data, n, out_c, ho * wo, mut l.gb, true)
+    if !need_dx { return Tensor.zeros(Shape.of1(0u64)) }
+    reset_work(mut l.work_c, rows_m * in_c)
+    gemm_nt(rows_m, in_c, ncol, l.work_b, l.w, mut l.work_c, [], l.gemm_backend, mut l.packed_a, mut l.packed_b)
+    let dx = Tensor.zeros(Shape.of4(n, in_c, h, w))
+    rows_to_nchw(l.work_c, n, in_c, h, w, mut dx.data)
+    dx
+}
+
+/// Backward pass for one layer. Accumulates `gw`/`gb` into `l` and returns the input gradient.
+pub fn layer_backward(mut l: Layer, x: Tensor, dy: Tensor) -> Tensor needs { std.tasks.Tasks, blas.Blas } {
+    match l.kind {
+        LayerKind.Linear { in_dim, out_dim } => linear_backward_packed(mut l, x, dy, in_dim, out_dim),
+        LayerKind.FusedLinear { in_dim, out_dim, activation } => {
+            let output = fused_linear_forward_packed(mut l, x, in_dim, out_dim, activation)
+            fused_linear_backward_packed(mut l, x, output, dy, in_dim, out_dim, activation)
+        }
+        LayerKind.Conv2d { in_c, out_c, kh, kw, stride, pad } => {
+            conv2d_backward_core(mut l, x, dy, in_c, out_c, kh, kw, stride, pad, true)
+        }
+        LayerKind.ConvTranspose2d { in_c, out_c, kh, kw, stride, pad } => {
+            conv_transpose_backward_core(mut l, x, dy, in_c, out_c, kh, kw, stride, pad, true)
+        }
+        LayerKind.AdaptiveAvgPool => {
+            let n = x.shape.dims[0]
+            let c = x.shape.dims[1]
+            let h = x.shape.dims[2]
+            let w = x.shape.dims[3]
+            let dx = Tensor.zeros(x.shape)
+            let inv = 1.0f32 / (h * w).to_f32()
+            for ni in 0..n {
+                for ci in 0..c {
+                    let g = dy.data[ni * c + ci] * inv
+                    let base = (ni * c + ci) * h * w
+                    for i in 0..h * w { dx.data[base + i] = g }
+                }
+            }
+            dx
+        }
+        LayerKind.Upsample { out_h, out_w } => {
+            let n = x.shape.dims[0]
+            let c = x.shape.dims[1]
+            let h = x.shape.dims[2]
+            let w = x.shape.dims[3]
+            let dx = Tensor.zeros(x.shape)
+            for ni in 0..n {
+                for ci in 0..c {
+                    let in_base = (ni * c + ci) * h * w
+                    let out_base = (ni * c + ci) * out_h * out_w
+                    for oh in 0..out_h {
+                        let ih = (oh * h) / out_h
+                        for ow in 0..out_w {
+                            let iw = (ow * w) / out_w
+                            dx.data[in_base + ih * w + iw] += dy.data[out_base + oh * out_w + ow]
+                        }
+                    }
+                }
+            }
+            dx
+        }
+        LayerKind.Relu => {
+            let dx = Tensor.zeros(x.shape)
+            for i in 0..x.data.len() {
+                dx.data[i] = if x.data[i] > 0.0f32 { dy.data[i] } else { 0.0f32 }
+            }
+            dx
+        }
+    }
+}
+
+/// Backward through a root network whose input gradient is unused. The first layer still
+/// accumulates parameter gradients but skips its input GEMM, matching `requires_grad=False`.
+pub fn layer_backward_without_input(mut l: Layer, x: Tensor, dy: Tensor) needs { std.tasks.Tasks, blas.Blas } {
+    if l.kind is LayerKind.Linear { in_dim, out_dim } {
+        linear_weight_backward_packed(mut l, x, dy, in_dim, out_dim)
+    } else if l.kind is LayerKind.FusedLinear { in_dim, out_dim, activation } {
+        let output = fused_linear_forward_packed(mut l, x, in_dim, out_dim, activation)
+        fused_linear_weight_backward_packed(mut l, x, output, dy, in_dim, out_dim, activation)
+    } else if l.kind is LayerKind.Conv2d { in_c, out_c, kh, kw, stride, pad } {
+        let _ = conv2d_backward_core(mut l, x, dy, in_c, out_c, kh, kw, stride, pad, false)
+    } else if l.kind is LayerKind.ConvTranspose2d { in_c, out_c, kh, kw, stride, pad } {
+        let _ = conv_transpose_backward_core(mut l, x, dy, in_c, out_c, kh, kw, stride, pad, false)
+    } else {
+        let _ = layer_backward(mut l, x, dy)
+    }
+}
+
+/// A sequential network with cached layer inputs for the backward pass.
+pub struct Net {
+    pub layers: Vec<Layer>,
+}
+
+pub fn Net.new() -> Net {
+    Net { layers: [] }
+}
+
+pub fn Net.push(mut n: Net, move l: Layer) {
+    n.layers.push(move l)
+}
+
+pub fn Net.set_gemm_backend(mut n: Net, backend: GemmBackend) {
+    for layer in mut n.layers { layer.set_gemm_backend(backend) }
+}
+
+/// Forwards through every layer and records each layer's input tensor.
+pub fn Net.forward(mut n: Net, move x: Tensor) -> (Tensor, Vec<Tensor>) needs { std.tasks.Tasks, blas.Blas } {
+    let cache: Vec<Tensor> = []
+    let cur: Tensor = move x
+    for l in mut n.layers {
+        let next = layer_forward(mut l, cur)
+        cache.push(move cur)
+        cur = move next
+    }
+    (cur, cache)
+}
+
+/// Forward without retaining the layer-input tape; used by explicit no_grad/eval execution.
+pub fn Net.forward_no_cache(mut n: Net, move x: Tensor) -> Tensor needs { std.tasks.Tasks, blas.Blas } {
+    let cur: Tensor = move x
+    for l in mut n.layers {
+        let next = layer_forward(mut l, cur)
+        cur = move next
+    }
+    cur
+}
+
+/// Forward through the network, retaining the layer-input tape only when `record` is true.
+pub fn Net.forward_mode(mut n: Net, move x: Tensor, record: bool) -> (Tensor, Vec<Tensor>) needs { std.tasks.Tasks, blas.Blas } {
+    if record {
+        n.forward(move x)
+    } else {
+        let out = n.forward_no_cache(move x)
+        (out, [])
+    }
+}
+
+/// Backwards through the network using the cached inputs, accumulating parameter gradients.
+pub fn Net.backward(mut n: Net, move dy: Tensor, cache: Vec<Tensor>) -> Tensor needs { std.tasks.Tasks, blas.Blas } {
+    assert cache.len() == n.layers.len()
+    let i: u64 = n.layers.len()
+    let cur: Tensor = move dy
+    // Reverse index loop; Blood has no mutable reverse iterator over Vec.
+    let mut_cur: Tensor = move cur
+    while i > 0u64 {
+        i -= 1u64
+        if n.layers[i].kind is LayerKind.FusedLinear { in_dim, out_dim, activation } {
+            assert i + 1u64 < cache.len()
+            let dx = fused_linear_backward_packed(mut n.layers[i], cache[i], cache[i + 1u64], mut_cur, in_dim, out_dim, activation)
+            mut_cur = move dx
+        } else {
+            let dx = layer_backward(mut n.layers[i], cache[i], mut_cur)
+            mut_cur = move dx
+        }
+    }
+    mut_cur
+}
+
+/// Backward through a root network without computing its unused input gradient.
+pub fn Net.backward_without_input(mut n: Net, move dy: Tensor, cache: Vec<Tensor>) needs { std.tasks.Tasks, blas.Blas } {
+    assert cache.len() == n.layers.len()
+    let i: u64 = n.layers.len()
+    let cur: Tensor = move dy
+    let mut_cur: Tensor = move cur
+    while i > 0u64 {
+        i -= 1u64
+        if n.layers[i].kind is LayerKind.FusedLinear { in_dim, out_dim, activation } {
+            assert i + 1u64 < cache.len()
+            if i == 0u64 {
+                fused_linear_weight_backward_packed(mut n.layers[i], cache[i], cache[i + 1u64], mut_cur, in_dim, out_dim, activation)
+                return
+            }
+            let dx = fused_linear_backward_packed(mut n.layers[i], cache[i], cache[i + 1u64], mut_cur, in_dim, out_dim, activation)
+            mut_cur = move dx
+        } else {
+            if i == 0u64 {
+                layer_backward_without_input(mut n.layers[i], cache[i], mut_cur)
+                return
+            }
+            let dx = layer_backward(mut n.layers[i], cache[i], mut_cur)
+            mut_cur = move dx
+        }
+    }
+}
+
+/// Network builders matching the layer layout logic in `Sheev13/vae/networks.py`
+/// (`EncodingCNN` / `DecodingCNN` automatic stride/padding/pool/upsample selection) and the MLP
+/// encoder/decoder stacks in `vae.py`.
+namespace tensorblood;
+
+priv fn pow_u64(base: u64, exp: u64) -> u64 {
+    let r: u64 = 1u64
+    for _ in 0..exp { r *= base }
+    r
+}
+
+/// Builds the encoder network (raw output dimension = `latent_dim * posterior_multiplier`).
+pub fn build_encoder(config: Config) -> Net {
+    let net = Net.new()
+    let enc_out = config.latent_dim * posterior_multiplier(config)
+    match config.enc_arch {
+        Arch.Mlp => {
+            let dims: Vec<u64> = []
+            dims.push(config.image_h * config.image_w * config.channels)
+            for i in 0..config.enc_mlp_hidden_len { dims.push(config.enc_mlp_hidden[i]) }
+            dims.push(enc_out)
+            for i in 0..dims.len() - 1u64 {
+                if i + 2u64 < dims.len() {
+                    net.push(Layer.fused_linear(dims[i], dims[i + 1u64], config.hidden_activation))
+                } else {
+                    net.push(Layer.linear(dims[i], dims[i + 1u64]))
+                }
+            }
+            net
+        }
+        Arch.Cnn => {
+            assert config.enc_cnn_chans_len > 0u64
+            let ch: Vec<u64> = []
+            for i in 0..config.enc_cnn_chans_len { ch.push(config.enc_cnn_chans[i]) }
+            if ch[0] != config.channels {
+                let ch2: Vec<u64> = []
+                ch2.push(config.channels)
+                for i in 0..ch.len() { ch2.push(ch[i]) }
+                ch.clear()
+                for i in 0..ch2.len() { ch.push(ch2[i]) }
+            }
+            let last_idx = ch.len() - 1u64
+            if ch[last_idx] == config.latent_dim {
+                ch[last_idx] = config.latent_dim * posterior_multiplier(config)
+            }
+            if ch[last_idx] != enc_out {
+                ch.push(enc_out)
+            }
+            assert ch.len() >= 2u64
+            let nconv = ch.len() - 1u64
+            // Quirk preserved from Sheev13/vae: Encoder never forwards `image_dims` to
+            // EncodingCNN, so the encoder's automatic stride/limit/kernel choice always assumes
+            // the EncodingCNN default (28, 28) even for other image sizes.
+            let max_dim: u64 = if config.image_h > config.image_w { config.image_h } else { config.image_w }
+            let min_dim: u64 = if config.image_h < config.image_w { config.image_h } else { config.image_w }
+            let ds: u64 = 2u64
+            let md = max_dim
+            for _ in 0..nconv { md /= 2u64 }
+            if md > 1u64 {
+                ds = 3u64
+                md = max_dim
+                for _ in 0..nconv { md /= 3u64 }
+                assert md <= 1u64
+            }
+            let limit: u64 = ch.len() - 2u64
+            let pwr: u64 = 1u64
+            let layer: u64 = 0u64
+            while layer < ch.len() {
+                if pwr > min_dim {
+                    limit = layer - 1u64
+                    break
+                }
+                layer += 1u64
+                pwr *= ds
+            }
+            let ksize: u64 = config.kernel_size
+            if ds == 2u64 && ksize % 2u64 != 0u64 { ksize += 1u64 }
+            if ds == 3u64 && ksize % 2u64 == 0u64 { ksize -= 1u64 }
+            assert ksize >= ds
+            let pad = (ksize - ds) / 2u64
+            let second_kernel = if ksize % 2u64 == 0u64 { ksize - 1u64 } else { ksize }
+            let same_pad = (second_kernel - 1u64) / 2u64
+            let i: u64 = 0u64
+            while i + 1u64 < ch.len() {
+                if i <= limit { net.push(Layer.conv2d(ch[i], ch[i + 1u64], ksize, ksize, ds, pad)) }
+                if i == limit { net.push(Layer.adaptive_avg_pool()) }
+                if i > limit { net.push(Layer.conv2d(ch[i], ch[i + 1u64], second_kernel, second_kernel, 1u64, same_pad)) }
+                if i + 2u64 < ch.len() { net.push(Layer.relu()) }
+                i += 1u64
+            }
+            net
+        }
+    }
+}
+
+/// Builds the decoder network (raw output channels = `channels * likelihood_multiplier`).
+pub fn build_decoder(config: Config) -> Net {
+    let net = Net.new()
+    match config.dec_arch {
+        Arch.Mlp => {
+            let dims: Vec<u64> = []
+            dims.push(config.latent_dim)
+            for i in 0..config.dec_mlp_hidden_len { dims.push(config.dec_mlp_hidden[i]) }
+            dims.push(config.image_h * config.image_w * config.channels * likelihood_multiplier(config))
+            for i in 0..dims.len() - 1u64 {
+                if i + 2u64 < dims.len() {
+                    net.push(Layer.fused_linear(dims[i], dims[i + 1u64], config.hidden_activation))
+                } else {
+                    net.push(Layer.linear(dims[i], dims[i + 1u64]))
+                }
+            }
+            net
+        }
+        Arch.Cnn => {
+            assert config.dec_cnn_chans_len > 0u64
+            let ch: Vec<u64> = []
+            for i in 0..config.dec_cnn_chans_len { ch.push(config.dec_cnn_chans[i]) }
+            if ch[0] != config.latent_dim {
+                let ch2: Vec<u64> = []
+                ch2.push(config.latent_dim)
+                for i in 0..ch.len() { ch2.push(ch[i]) }
+                ch.clear()
+                for i in 0..ch2.len() { ch.push(ch2[i]) }
+            }
+            let target_c = config.channels * likelihood_multiplier(config)
+            let last_idx = ch.len() - 1u64
+            if ch[last_idx] == config.channels {
+                ch[last_idx] = target_c
+            }
+            if ch[last_idx] != target_c {
+                ch.push(target_c)
+            }
+            assert ch.len() >= 2u64
+            let min_dim = if config.image_h < config.image_w { config.image_h } else { config.image_w }
+            let us: u64 = 2u64
+            if pow_u64(2u64, ch.len()) < min_dim {
+                us = 3u64
+                assert pow_u64(3u64, ch.len()) >= min_dim
+            }
+            let limit: u64 = ch.len() - 2u64
+            let pwr: u64 = 1u64
+            let layer: u64 = 0u64
+            while layer < ch.len() {
+                if pwr > min_dim {
+                    limit = layer - 1u64
+                    break
+                }
+                layer += 1u64
+                pwr *= us
+            }
+            let ksize: u64 = config.kernel_size
+            if us == 2u64 && ksize % 2u64 != 0u64 { ksize += 1u64 }
+            if us == 3u64 && ksize % 2u64 == 0u64 { ksize -= 1u64 }
+            assert ksize >= us
+            let pad = (ksize - us) / 2u64
+            let second_kernel = if ksize % 2u64 == 0u64 { ksize - 1u64 } else { ksize }
+            let same_pad = (second_kernel - 1u64) / 2u64
+            let i: u64 = 0u64
+            while i + 1u64 < ch.len() {
+                if i < limit { net.push(Layer.conv_transpose2d(ch[i], ch[i + 1u64], ksize, ksize, us, pad)) }
+                if i == limit { net.push(Layer.upsample(config.image_h, config.image_w)) }
+                if i >= limit { net.push(Layer.conv_transpose2d(ch[i], ch[i + 1u64], second_kernel, second_kernel, 1u64, same_pad)) }
+                if i + 2u64 < ch.len() { net.push(Layer.relu()) }
+                i += 1u64
+            }
+            net
+        }
+    }
+}
+
+
+/// Number of trainable scalar parameters in all layers of a sequential network.
+pub fn Net.param_count(n: Net) -> u64 {
+    let total: u64 = 0u64
+    for layer in n.layers { total += layer.param_count() }
+    total
+}
+
+/// Zeroes parameter gradients and Adam moments for every layer in a sequential network.
+pub fn Net.zero_grad(mut n: Net) {
+    for layer in mut n.layers { layer.zero_grad() }
+}
+
+/// Lazy gradient reset for every layer in a sequential network.
+pub fn Net.zero_grad_lazy(mut n: Net) {
+    for layer in mut n.layers { layer.zero_grad_lazy() }
+}
+
+impl Module for Layer {
+    fn param_count(l: Self) -> u64 { Layer.param_count(l) }
+    fn zero_grad(mut l: Self) { Layer.zero_grad(mut l) }
+}
+
+impl Module for Net {
+    fn param_count(n: Self) -> u64 { Net.param_count(n) }
+    fn zero_grad(mut n: Self) { Net.zero_grad(mut n) }
+}

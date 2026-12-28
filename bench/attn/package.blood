@@ -1,16 +1,17 @@
-/// `bench/attn`: standalone CPU-only Multi-Head Self-Attention forward/backward benchmark.
-/// Pure Blood uses the portable packed `f32x8` GEMM path with zero FFI; opt-in
-/// `ATTN_BACKEND=cblas` routes GEMMs through the canonical `blas.cblas` provider
-/// (`allow_ffi: true`, trusted native Accelerate/OpenBLAS, not sandboxed).
+/// `attn` benchmark driver: thin consumer of the `tensorblood` library's attention lowering and
+/// GEMM backend contract. `ATTN_BACKEND=pure` is zero-FFI; `ATTN_BACKEND=cblas` explicitly opts
+/// into the trusted native `tensorblood.accelerate` adapter (`allow_ffi: true`).
 Package {
     name: "attn"
     src: "."
     entry: "attn.main"
-    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    caps: [.Env, .Fs, .Scheduler, .Stdio]
     test_caps: [.Scheduler]
     deps: [
-        Dep { name: "vae", caps: [.Env, .Fs, .Scheduler, .Stdio] },
-        Dep { name: "blas" },
-        Dep { name: "blas.cblas", allow_ffi: true },
+        Dep { name: "tensorblood", caps: [.Fs, .Scheduler] },
+        Dep { name: "tensorblood.accelerate", caps: [.Fs, .Scheduler], allow_ffi: true },
+    ]
+    batches: [
+        Batch { name: "attn", include: ["bench/attn/*.blood"] }
     ]
 }

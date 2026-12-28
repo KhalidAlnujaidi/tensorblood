@@ -1,0 +1,139 @@
+/// Public library API tests for the v0.1 tensorblood surface: dtype metadata, backend descriptors,
+/// Module/Optimizer traits, StreamRng wrapper, GradGuard/no_grad, and backend parity reports.
+namespace tensorblood;
+
+test "dtype metadata and backend descriptors" {
+    let f = DType.F32
+    let u = DType.U8
+    assert f.byte_size() == 4u64 && u.byte_size() == 1u64
+    assert f.name() == "f32" && u.name() == "u8"
+    assert VERSION == "0.1.0"
+    let pure = backend_from_name("pure")
+    let cblas = backend_from_name("anything-else")
+    assert pure is GemmBackend.Pure && cblas is GemmBackend.Pure
+    assert backend_from_name("cblas") is GemmBackend.Cblas
+    assert Backend.name(GemmBackend.Pure) == "pure"
+    assert Backend.name(GemmBackend.Cblas) == "cblas"
+    assert Backend.gemm_backend(GemmBackend.Cblas) is GemmBackend.Cblas
+    assert tensorblood.accelerate.backend_from_switch("cblas") is GemmBackend.Cblas
+    assert tensorblood.accelerate.backend_from_switch("pure") is GemmBackend.Pure
+}
+
+test "module trait reports and zeroes layer, net, and model state" {
+    provide { blas.Simd, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = Layer.linear(2u64, 3u64)
+        assert Module.param_count(l) == 9u64
+        let mut_l = l
+        Module.zero_grad(mut mut_l)
+        let net = Net.new()
+        net.push(Layer.linear(2u64, 3u64))
+        assert Module.param_count(net) == 9u64
+        let mut_net = net
+        Module.zero_grad(mut mut_net)
+        let cfg = Config.new(4u64, 3u64, 1u64, 2u64)
+            .with_enc_arch(Arch.Mlp)
+            .with_enc_mlp_hidden([3u64])
+            .with_dec_arch(Arch.Mlp)
+            .with_dec_mlp_hidden([4u64])
+            .with_posterior(PosteriorKind.Diagonal)
+            .with_likelihood(LikelihoodKind.Bernoulli)
+            .with_elbo_reduction(ElboReduction.Sum)
+            .with_likelihood_activation(Activation.Sigmoid)
+        let mut_model = Model.new_deterministic(cfg, 0u64)
+        assert Module.param_count(mut_model) == mut_model.param_count()
+        Module.zero_grad(mut mut_model)
+        let pair = MhaModel.new_det_from(MhaConfig {
+            batch: 2u64, heads: 2u64, head_dim: 8u64, seq: 8u64,
+            causal: true, softmax: SoftmaxMode.Unfused,
+        }, 0u64)
+        let mut_mha = pair.0
+        assert Module.param_count(mut_mha) == 1088u64
+        Module.zero_grad(mut mut_mha)
+    }
+}
+
+test "sgd and adam optimizer traits update numeric buffers and explicit steps" {
+    let grads: [f32; 9] = [1.0f32, -2.0f32, 0.5f32, 0.0f32, 1.5f32, -1.0f32, 2.0f32, 0.25f32, -0.5f32]
+    let mut_v: Vec<f32> = Vec.filled<f32>(9u64, 2.0f32)
+    let mut_s: Vec<f32> = []
+    let mut_m: Vec<f32> = []
+    let sgd = Sgd.new(0.1f32)
+    Optimizer.update(mut sgd, mut mut_v, grads, mut mut_m, mut mut_s)
+    assert (mut_v[0u64] - 1.9f32).abs() <= 1e-6f32
+    assert (mut_v[1u64] - 2.2f32).abs() <= 1e-6f32
+
+    let mut_av: Vec<f32> = Vec.filled<f32>(9u64, 0.0f32)
+    let mut_am: Vec<f32> = Vec.filled<f32>(9u64, 0.0f32)
+    let mut_av2: Vec<f32> = Vec.filled<f32>(9u64, 0.0f32)
+    let mut_am2: Vec<f32> = Vec.filled<f32>(9u64, 0.0f32)
+    let adam = Adam.new(0.01f32).with_betas(0.9f32, 0.999f32).with_eps(1e-8f32)
+    Optimizer.update(mut adam, mut mut_av, grads, mut mut_am, mut mut_av2)
+    let _ = mut_am2
+    assert mut_av[0u64] < 0.0f32
+    assert mut_av[1u64] > 0.0f32
+    assert mut_av[0u64].is_finite() && mut_av[8u64].is_finite()
+}
+
+test "stream rng wrapper and grad guard preserve state and restore mode" {
+    provide { blas.Simd, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = StreamRng.new(7u64, 3u64)
+        let b = StreamRng.new(7u64, 3u64)
+        assert a.next() == b.next()
+        let r1 = StreamRng.new(7u64, 3u64).into_rng()
+        let r2 = StreamRng.new(7u64, 3u64).into_rng()
+        assert r1.normal_f32() == r2.normal_f32()
+        let mut_sr = StreamRng.new(9u64, 0u64)
+        let x = mut_sr.normal_f32()
+        assert x.is_finite()
+        let r = mut_sr.range_f32(0.0f32, 1.0f32)
+        assert r >= 0.0f32 && r < 1.0f32
+        let order: Vec<u64> = [0u64, 1u64, 2u64, 3u64]
+        mut_sr.shuffle(mut order)
+        assert order.len() == 4u64
+        let c_sr = StreamRng.new(9u64, 0u64)
+        let d_sr = StreamRng.new(9u64, 1u64)
+        assert c_sr.next() != d_sr.next()
+
+        let cfg = Config.new(4u64, 3u64, 1u64, 2u64)
+            .with_enc_arch(Arch.Mlp)
+            .with_enc_mlp_hidden([3u64])
+            .with_dec_arch(Arch.Mlp)
+            .with_dec_mlp_hidden([4u64])
+            .with_posterior(PosteriorKind.Diagonal)
+            .with_likelihood(LikelihoodKind.Bernoulli)
+            .with_elbo_reduction(ElboReduction.Sum)
+            .with_likelihood_activation(Activation.Sigmoid)
+        let m = Model.new_deterministic(cfg, 0u64)
+        assert m.grad_enabled
+        let guard = no_grad().enter(mut m)
+        assert !m.grad_enabled
+        let x = Tensor.filled(Shape.of4(2u64, 4u64, 3u64, 1u64), 0.5f32)
+        let eps = Tensor.zeros(Shape.of3(2u64, 1u64, 2u64))
+        let res = m.elbo_forward_eps(x, 1u64, false, 0.5f32, move eps)
+        assert res.cache.enc_cache.len() == 0u64 && res.cache.dec_cache.len() == 0u64
+        guard.restore(mut m)
+        assert m.grad_enabled
+        let guard2 = GradGuard.new().enter(mut m)
+        assert !m.grad_enabled
+        guard2.restore(mut m)
+        assert m.grad_enabled
+    }
+}
+
+test "backend parity oracle reports pure vs accelerate agreement" {
+    provide { blas.Simd, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a: [f32; 6] = [1.0f32, 2.0f32, -1.0f32, 0.5f32, 0.25f32, -0.75f32]
+        let b: [f32; 6] = [0.5f32, -1.0f32, 2.0f32, 1.5f32, 0.0f32, 0.25f32]
+        let rep = check_backend_parity(2u64, 2u64, 3u64, a, b, 1e-4f32)
+        assert rep.elements == 4u64
+        assert rep.passed
+        assert rep.max_abs >= 0.0f32 && rep.max_rel >= 0.0f32 && rep.l2_rel >= 0.0f32
+    }
+    provide { tensorblood.accelerate.Sys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a: [f32; 6] = [1.0f32, 2.0f32, -1.0f32, 0.5f32, 0.25f32, -0.75f32]
+        let b: [f32; 6] = [0.5f32, -1.0f32, 2.0f32, 1.5f32, 0.0f32, 0.25f32]
+        let rep = tensorblood.accelerate.check_parity(2u64, 2u64, 3u64, a, b, 1e-4f32)
+        assert rep.elements == 4u64
+        assert rep.passed
+    }
+}

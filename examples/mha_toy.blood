@@ -1,0 +1,35 @@
+/// Self-contained tiny Multi-Head Self-Attention forward/backward/train-step example.
+namespace tensorblood;
+
+/// Runs one tiny causal MHA step on deterministic fixtures and prints loss and gradient norm.
+pub fn run_mha_toy_example() -> u8 needs { std.sys.Stdio, std.tasks.Tasks, blas.Blas } {
+        let cfg = MhaConfig {
+            batch: 2u64,
+            heads: 2u64,
+            head_dim: 8u64,
+            seq: 8u64,
+            causal: true,
+            softmax: SoftmaxMode.Unfused,
+        }
+        let pair = MhaModel.new_det_from(cfg, 0u64)
+        let model = pair.0
+        let inputs = det_inputs(cfg, pair.1)
+        let ws = MhaWorkspace.new(cfg, GemmBackend.Pure)
+        let loss = mha_loss(mut ws, model, inputs.0, inputs.1, true)
+        let back_loss = mha_backward(mut ws, mut model, inputs.0, inputs.1)
+        let train_loss = mha_train_step(mut ws, mut model, inputs.0, inputs.1, 0.001f32)
+        std.sys.Stdio.write_out("MHA_TOY_EXAMPLE params=${model.param_count()} loss=$loss back_loss=$back_loss train_loss=$train_loss\n") ?? ()
+        0u8
+}
+
+namespace tensorblood.examples.mha_toy;
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemStdio,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        blas.Simd,
+    } {
+        tensorblood.run_mha_toy_example()
+    }
+}

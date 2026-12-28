@@ -1,0 +1,36 @@
+/// Explicit gradient-mode guard helpers. Blood has no destructors, so a guard is an explicit
+/// two-step token: construct with `no_grad()`, call `enter(mut model)` to suppress tape retention,
+/// and call `restore(mut model)` on the normal exit path.
+namespace tensorblood;
+
+/// Captured gradient-mode state for explicit restore after a no-gradient region.
+@derive(Copy)
+pub struct GradGuard {
+    pub previous_enabled: bool,
+    pub active: bool,
+}
+
+/// Creates a suppress-gradients guard. `GradGuard.new()` is the constructor alias.
+pub fn no_grad() -> GradGuard {
+    GradGuard { previous_enabled: false, active: false }
+}
+
+pub fn GradGuard.new() -> GradGuard {
+    no_grad()
+}
+
+/// Applies the guard to a model, recording its previous `grad_enabled` value and disabling tape
+/// retention. Returns the armed guard to pass to [[GradGuard.restore]].
+pub fn GradGuard.enter(guard: GradGuard, mut model: Model) -> GradGuard {
+    let _ = guard
+    let previous = model.grad_enabled
+    model.set_grad_enabled(false)
+    GradGuard { previous_enabled: previous, active: true }
+}
+
+/// Restores the model's captured gradient mode when the guard is armed; unarmed guards are no-ops.
+pub fn GradGuard.restore(guard: GradGuard, mut model: Model) {
+    if guard.active {
+        model.set_grad_enabled(guard.previous_enabled)
+    }
+}

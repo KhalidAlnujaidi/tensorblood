@@ -1,0 +1,17 @@
+/// `tensorblood` (v0.1.0): extensible native Blood CPU deep learning library.
+///
+/// Pure default: the root package has no FFI and no native dependency. Its portable `Backend.Pure`
+/// uses packed `std.simd.f32x8` kernels and the bundled pure-Blood `blas` service/providers.
+/// Native CBLAS/Accelerate is an opt-in sibling package under `backends/accelerate`
+/// (`tensorblood.accelerate`, declared with `allow_ffi: true` by consumers).
+///
+/// Public surface lives under `src/` (`namespace tensorblood`); the pure BLAS contract stays in
+/// `namespace blas` in `src/blas.blood`. `src/lib.blood` is the crate-style entry index.
+Package {
+    name: "tensorblood"
+    version: "0.1.0"
+    caps: [.Fs, .Scheduler]
+    batches: [
+        Batch { name: "tensorblood", include: ["src/*.blood", "src/lowering/*.blood"] }
+    ]
+}

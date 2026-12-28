@@ -1,0 +1,41 @@
+/// Self-contained MNIST-shaped VAE example (28x28x1 synthetic images, no external dataset).
+/// Uses `Config.mnist_tutorial` dimensions with a reduced hidden width for a fast run; for the
+/// full 30-epoch MNIST benchmark use `bench/vae` and the reproduction guide in `bench/vae/BENCHMARK.md`.
+namespace tensorblood;
+
+/// Runs a short pure-Backend VAE training loop and prints the first/last ELBO and RMSE.
+pub fn run_vae_mnist_example() -> u8 needs { std.sys.Stdio, std.tasks.Tasks, blas.Blas } {
+        let cfg = Config.new(28u64, 28u64, 1u64, 16u64)
+            .with_enc_arch(Arch.Mlp)
+            .with_dec_arch(Arch.Mlp)
+            .with_enc_mlp_hidden([32u64, 32u64])
+            .with_dec_mlp_hidden([32u64, 32u64])
+            .with_hidden_activation(HiddenActivation.LeakyRelu { negative_slope: 0.2f32 })
+            .with_likelihood(LikelihoodKind.Bernoulli)
+            .with_elbo_reduction(ElboReduction.Sum)
+            .with_diagonal_jitter(0.0f32)
+        let mut_model = Model.new_random(cfg, 42u64)
+        let data = synthetic_images(64u64, 28u64, 28u64, 1u64)
+        let tcfg = TrainConfig.defaults()
+            .with_lr(0.005f32)
+            .with_batch_size(8u64)
+            .with_max_epochs(20u64)
+        let stream = StreamRng.new(42u64, 0u64)
+        let report = train_model(mut mut_model, data, tcfg, mut stream.into_rng())
+        let first = report.elbo[0u64]
+        let last = report.elbo[report.elbo.len() - 1u64]
+        std.sys.Stdio.write_out("VAE_MNIST_EXAMPLE params=${mut_model.param_count()} steps=${report.epochs_run} elbo_first=$first elbo_last=$last\n") ?? ()
+        0u8
+}
+
+namespace tensorblood.examples.vae_mnist;
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemStdio,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        blas.Simd,
+    } {
+        tensorblood.run_vae_mnist_example()
+    }
+}

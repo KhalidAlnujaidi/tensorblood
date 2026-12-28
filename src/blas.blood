@@ -1,0 +1,1001 @@
+/// Pure-Blood BLAS Level 1/2/3 service contract and portable providers, bundled into tensorblood.
+/// Zero FFI: the default pure backend uses this module directly, and the opt-in Accelerate adapter
+/// implements the same `blas.Blas` service from `backends/accelerate`.
+/// Pure-Blood BLAS Level 1/2/3 service contract (`Blas`) and shared row-major validation and
+/// scaling helpers reused by `blas.Ref`, `blas.Simd`, and the opt-in `tensorblood.accelerate.Live`.
+namespace blas
+
+/// Matrix transpose selector for row-major Level 2 and Level 3 operations.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum Transpose {
+    /// Use the matrix as stored (`rows x cols`).
+    NoTrans,
+    /// Use the matrix transpose (`cols x rows` mathematically, stored as `rows x cols`).
+    Trans,
+}
+
+/// Validation failure returned before any output slice is mutated.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum Error {
+    /// A vector stride (`incx` or `incy`) was zero.
+    InvalidStride { inc: u64 },
+    /// A row-major matrix leading dimension was smaller than `max(1, cols)`.
+    InvalidLeadingDim { expected: u64, actual: u64 },
+    /// An input or output slice held fewer elements than required by its shape and stride.
+    BufferTooSmall { expected: u64, actual: u64 },
+    /// A required element span overflowed `u64`, or an individual argument exceeded a provider's
+    /// index limit (such as `i32.MAX` in `tensorblood.accelerate.Live`, which bounds individual dimensions,
+    /// strides, and leading dimensions rather than computed element spans).
+    DimensionOverflow,
+}
+
+/// Row-major real BLAS Level 1, 2, and 3 operations over `f32` and `f64` slices.
+///
+/// Provide `blas.Ref` for the pure-Blood scalar reference implementation, `blas.Simd` for the
+/// pure-Blood tiled `f32x8` SIMD provider, or `tensorblood.accelerate.Live` for native LP64 CBLAS (Apple
+/// Accelerate / OpenBLAS).
+pub service Blas {
+    // --- Level 1 ---
+
+    /// Returns `sum_{i=0}^{n-1} x[i * incx] * y[i * incy]` (`0.0` when `n == 0`).
+    fn sdot(n: u64, x: [f32], incx: u64, y: [f32], incy: u64) -> f32 fails { Error }
+    /// Returns `sum_{i=0}^{n-1} x[i * incx] * y[i * incy]` (`0.0` when `n == 0`).
+    fn ddot(n: u64, x: [f64], incx: u64, y: [f64], incy: u64) -> f64 fails { Error }
+
+    /// Computes `y := alpha * x + y` in place. When `alpha == 0.0`, `x` is not read.
+    fn saxpy(n: u64, alpha: f32, x: [f32], incx: u64, mut y: [f32], incy: u64) fails { Error }
+    /// Computes `y := alpha * x + y` in place. When `alpha == 0.0`, `x` is not read.
+    fn daxpy(n: u64, alpha: f64, x: [f64], incx: u64, mut y: [f64], incy: u64) fails { Error }
+
+    /// Computes `x := alpha * x` in place.
+    fn sscal(n: u64, alpha: f32, mut x: [f32], incx: u64) fails { Error }
+    /// Computes `x := alpha * x` in place.
+    fn dscal(n: u64, alpha: f64, mut x: [f64], incx: u64) fails { Error }
+
+    /// Returns the Euclidean norm `||x||_2` using overflow- and underflow-safe scaling.
+    fn snrm2(n: u64, x: [f32], incx: u64) -> f32 fails { Error }
+    /// Returns the Euclidean norm `||x||_2` using overflow- and underflow-safe scaling.
+    fn dnrm2(n: u64, x: [f64], incx: u64) -> f64 fails { Error }
+
+    // --- Level 2 ---
+
+    /// Computes `y := alpha * op(a) * x + beta * y` for row-major `m x n` matrix `a`.
+    fn sgemv(
+        trans: Transpose,
+        m: u64,
+        n: u64,
+        alpha: f32,
+        a: [f32],
+        lda: u64,
+        x: [f32],
+        incx: u64,
+        beta: f32,
+        mut y: [f32],
+        incy: u64,
+    ) fails { Error }
+
+    /// Computes `y := alpha * op(a) * x + beta * y` for row-major `m x n` matrix `a`.
+    fn dgemv(
+        trans: Transpose,
+        m: u64,
+        n: u64,
+        alpha: f64,
+        a: [f64],
+        lda: u64,
+        x: [f64],
+        incx: u64,
+        beta: f64,
+        mut y: [f64],
+        incy: u64,
+    ) fails { Error }
+
+    // --- Level 3 ---
+
+    /// Computes `c := alpha * op(a) * op(b) + beta * c` for row-major `m x n` matrix `c` with
+    /// contraction dimension `k`.
+    fn sgemm(
+        trans_a: Transpose,
+        trans_b: Transpose,
+        m: u64,
+        n: u64,
+        k: u64,
+        alpha: f32,
+        a: [f32],
+        lda: u64,
+        b: [f32],
+        ldb: u64,
+        beta: f32,
+        mut c: [f32],
+        ldc: u64,
+    ) fails { Error }
+
+    /// Computes `c := alpha * op(a) * op(b) + beta * c` for row-major `m x n` matrix `c` with
+    /// contraction dimension `k`.
+    fn dgemm(
+        trans_a: Transpose,
+        trans_b: Transpose,
+        m: u64,
+        n: u64,
+        k: u64,
+        alpha: f64,
+        a: [f64],
+        lda: u64,
+        b: [f64],
+        ldb: u64,
+        beta: f64,
+        mut c: [f64],
+        ldc: u64,
+    ) fails { Error }
+}
+
+// ---------------------------------------------------------------------------
+// Shared overflow-safe validation helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_mul_dim(a: u64, b: u64) -> u64 fails { Error } {
+    try { a.checked_mul(b)? } catch { std.Overflow {} => fail Error.DimensionOverflow }
+}
+
+priv fn checked_add_dim(a: u64, b: u64) -> u64 fails { Error } {
+    try { a.checked_add(b)? } catch { std.Overflow {} => fail Error.DimensionOverflow }
+}
+
+/// Returns the minimum slice length for an `n`-element vector with positive stride `inc`.
+/// Rejects `inc == 0` even when `n == 0`, matching CBLAS Level 2 `xerbla` semantics (applied
+/// uniformly to Level 1).
+pub fn required_vec_len(n: u64, inc: u64) -> u64 fails { Error } {
+    if inc == 0u64 { fail Error.InvalidStride { inc } }
+    if n == 0u64 { return 0u64 }
+    let span = checked_mul_dim(n - 1u64, inc)?
+    checked_add_dim(span, 1u64)?
+}
+
+/// Returns the minimum slice length for a row-major `rows x cols` matrix with leading dimension
+/// `ld`. Requires `ld >= max(1, cols)` even when `rows == 0` or `cols == 0`.
+pub fn required_matrix_len(rows: u64, cols: u64, ld: u64) -> u64 fails { Error } {
+    let min_ld = if cols == 0u64 { 1u64 } else { cols }
+    if ld < min_ld { fail Error.InvalidLeadingDim { expected: min_ld, actual: ld } }
+    if rows == 0u64 || cols == 0u64 { return 0u64 }
+    let span = checked_mul_dim(rows - 1u64, ld)?
+    checked_add_dim(span, cols)?
+}
+
+/// Validates stride, span arithmetic, and slice length for one vector.
+pub fn validate_vec(n: u64, inc: u64, actual: u64) fails { Error } {
+    let expected = required_vec_len(n, inc)?
+    if actual < expected { fail Error.BufferTooSmall { expected, actual } }
+}
+
+/// Validates leading dimension, span arithmetic, and slice length for one row-major matrix.
+pub fn validate_matrix(rows: u64, cols: u64, ld: u64, actual: u64) fails { Error } {
+    let expected = required_matrix_len(rows, cols, ld)?
+    if actual < expected { fail Error.BufferTooSmall { expected, actual } }
+}
+
+/// Validates arguments for unary Level 1 operations (`sscal`, `dscal`, `snrm2`, `dnrm2`).
+pub fn validate_unary_vec(n: u64, incx: u64, x_len: u64) fails { Error } {
+    validate_vec(n, incx, x_len)?
+}
+
+/// Validates arguments for binary Level 1 operations (`sdot`, `ddot`, `saxpy`, `daxpy`).
+pub fn validate_binary_vec(n: u64, incx: u64, x_len: u64, incy: u64, y_len: u64) fails { Error } {
+    validate_vec(n, incx, x_len)?
+    validate_vec(n, incy, y_len)?
+}
+
+/// Returns `(len_x, len_y)` for `gemv` on a row-major `m x n` matrix under `trans`.
+pub fn gemv_lens(trans: Transpose, m: u64, n: u64) -> (u64, u64) {
+    match trans {
+        .NoTrans => (n, m),
+        .Trans => (m, n),
+    }
+}
+
+/// Validates matrix and vector arguments for `sgemv` and `dgemv`.
+pub fn validate_gemv(
+    trans: Transpose,
+    m: u64,
+    n: u64,
+    lda: u64,
+    a_len: u64,
+    incx: u64,
+    x_len: u64,
+    incy: u64,
+    y_len: u64,
+) fails { Error } {
+    validate_matrix(m, n, lda, a_len)?
+    let (len_x, len_y) = gemv_lens(trans, m, n)
+    validate_vec(len_x, incx, x_len)?
+    validate_vec(len_y, incy, y_len)?
+}
+
+/// Validates matrix arguments for `sgemm` and `dgemm`.
+pub fn validate_gemm(
+    trans_a: Transpose,
+    trans_b: Transpose,
+    m: u64,
+    n: u64,
+    k: u64,
+    lda: u64,
+    a_len: u64,
+    ldb: u64,
+    b_len: u64,
+    ldc: u64,
+    c_len: u64,
+) fails { Error } {
+    let (a_rows, a_cols) = match trans_a {
+        .NoTrans => (m, k),
+        .Trans => (k, m),
+    }
+    let (b_rows, b_cols) = match trans_b {
+        .NoTrans => (k, n),
+        .Trans => (n, k),
+    }
+    validate_matrix(a_rows, a_cols, lda, a_len)?
+    validate_matrix(b_rows, b_cols, ldb, b_len)?
+    validate_matrix(m, n, ldc, c_len)?
+}
+
+// ---------------------------------------------------------------------------
+// Shared beta-scaling helpers (BLAS zeroing rule for NaN/Inf safety)
+// ---------------------------------------------------------------------------
+
+/// Applies `y := beta * y` with BLAS `beta == 0.0` semantics (writes literal `0.0` so `NaN`/`Inf`
+/// entries are cleared, and skips untouched when `beta == 1.0`).
+pub fn scale_or_zero_vec_f32(n: u64, beta: f32, mut y: [f32], incy: u64) fails { Error } {
+    validate_vec(n, incy, y.len())?
+    if n == 0u64 || beta == 1.0f32 { return }
+    if beta == 0.0f32 {
+        for i in 0u64..n {
+            y[i * incy] = 0.0f32
+        }
+    } else {
+        for i in 0u64..n {
+            y[i * incy] = beta * y[i * incy]
+        }
+    }
+}
+
+/// Applies `y := beta * y` with BLAS `beta == 0.0` semantics (writes literal `0.0` so `NaN`/`Inf`
+/// entries are cleared, and skips untouched when `beta == 1.0`).
+pub fn scale_or_zero_vec_f64(n: u64, beta: f64, mut y: [f64], incy: u64) fails { Error } {
+    validate_vec(n, incy, y.len())?
+    if n == 0u64 || beta == 1.0f64 { return }
+    if beta == 0.0f64 {
+        for i in 0u64..n {
+            y[i * incy] = 0.0f64
+        }
+    } else {
+        for i in 0u64..n {
+            y[i * incy] = beta * y[i * incy]
+        }
+    }
+}
+
+/// Applies `c := beta * c` to a row-major `rows x cols` matrix with BLAS `beta == 0.0` semantics
+/// (writes literal `0.0` so `NaN`/`Inf` entries are cleared, and leaves padding columns `>= cols`
+/// and untouched `beta == 1.0` entries unchanged).
+pub fn scale_or_zero_matrix_f32(
+    rows: u64,
+    cols: u64,
+    beta: f32,
+    mut c: [f32],
+    ldc: u64,
+) fails { Error } {
+    validate_matrix(rows, cols, ldc, c.len())?
+    if rows == 0u64 || cols == 0u64 || beta == 1.0f32 { return }
+    if beta == 0.0f32 {
+        for i in 0u64..rows {
+            let row = i * ldc
+            for j in 0u64..cols {
+                c[row + j] = 0.0f32
+            }
+        }
+    } else {
+        for i in 0u64..rows {
+            let row = i * ldc
+            for j in 0u64..cols {
+                c[row + j] = beta * c[row + j]
+            }
+        }
+    }
+}
+
+/// Applies `c := beta * c` to a row-major `rows x cols` matrix with BLAS `beta == 0.0` semantics
+/// (writes literal `0.0` so `NaN`/`Inf` entries are cleared, and leaves padding columns `>= cols`
+/// and untouched `beta == 1.0` entries unchanged).
+pub fn scale_or_zero_matrix_f64(
+    rows: u64,
+    cols: u64,
+    beta: f64,
+    mut c: [f64],
+    ldc: u64,
+) fails { Error } {
+    validate_matrix(rows, cols, ldc, c.len())?
+    if rows == 0u64 || cols == 0u64 || beta == 1.0f64 { return }
+    if beta == 0.0f64 {
+        for i in 0u64..rows {
+            let row = i * ldc
+            for j in 0u64..cols {
+                c[row + j] = 0.0f64
+            }
+        }
+    } else {
+        for i in 0u64..rows {
+            let row = i * ldc
+            for j in 0u64..cols {
+                c[row + j] = beta * c[row + j]
+            }
+        }
+    }
+}
+
+/// Pure-Blood, stateless reference implementation of `blas.Blas` (`blas.Ref`).
+namespace blas
+
+priv fn mat_strides(trans: Transpose, ld: u64) -> (u64, u64) {
+    match trans {
+        .NoTrans => (ld, 1u64),
+        .Trans => (1u64, ld),
+    }
+}
+
+/// Resolves a `scale * ssq.sqrt()` result on or above `f64.MAX` in `dnrm2`.
+///
+/// Compares the exact product `scale^2 * ssq` (up to 159 significand bits) against the squared
+/// IEEE-754 round-to-nearest-even overflow threshold
+/// `(f64.MAX + 0.5 * ulp(f64.MAX))^2 = (2^1024 - 2^970)^2` using 192-bit unsigned integer
+/// arithmetic on the 53-bit significands (`std.u64.mul_wide` and `std.u64.add_carry`). Because
+/// `f64.MAX` has an odd significand, an exact tie rounds up to `+Inf`, so this returns `f64.MAX`
+/// strictly when `scale^2 * ssq < (2^1024 - 2^970)^2` and `+Inf` otherwise. Expects finite
+/// positive `scale` and `ssq` (non-finite inputs return `+Inf`; zero/subnormal inputs stay
+/// strictly below the threshold and return `f64.MAX`). Covers both `scale * r` overflowing when
+/// `r` rounded up and `scale * r == f64.MAX` when `r` rounded down, without first-order
+/// square-root truncation or `f64` rounding.
+/// Internal overflow-boundary resolver exposed for the BLAS parity suite.
+pub fn resolve_dnrm2_overflow(scale: f64, ssq: f64) -> f64 {
+    let sb = scale.to_bits()
+    let qb = ssq.to_bits()
+    let es = (sb >> 52u64) & 0x7ffu64
+    let eq = (qb >> 52u64) & 0x7ffu64
+    if es == 0x7ffu64 || eq == 0x7ffu64 { return std.f64.INFINITY }
+    if es == 0u64 || eq == 0u64 { return std.f64.MAX }
+    // `scale = ms * 2^(es - 1075)` and `ssq = mq * 2^(eq - 1075)` with `ms, mq in [2^52, 2^53)`.
+    // Testing `(ms^2 * mq) * 2^(2*es + eq - 3225) < (2^54 - 1)^2 * 2^1940` reduces to
+    // `ms^2 * mq < (2^54 - 1)^2 * 2^(5165 - exp_sum)`.
+    // At `exp_sum <= 5114`, `(2^53 - 1)^3 < (2^54 - 1)^2 * 2^51` strictly (`2^159 - 3*2^106 < 2^159 - 2^106`).
+    // At `exp_sum >= 5117`, `(2^52)^3 = 2^156 > (2^54 - 1)^2 * 2^48` strictly.
+    // Only `exp_sum` in `{5115, 5116}` (`shift` in `{50, 49}`) can cross the threshold.
+    let exp_sum = 2u64 * es + eq
+    if exp_sum < 5115u64 { return std.f64.MAX }
+    if exp_sum > 5116u64 { return std.f64.INFINITY }
+    let ms = (1u64 << 52u64) | (sb & 0x000f_ffff_ffff_ffffu64)
+    let mq = (1u64 << 52u64) | (qb & 0x000f_ffff_ffff_ffffu64)
+    let s2 = std.u64.mul_wide(ms, ms)
+    let p0 = std.u64.mul_wide(s2.lo, mq)
+    let p1 = std.u64.mul_wide(s2.hi, mq)
+    let (w1, c1) = std.u64.add_carry(p0.hi, p1.lo, 0u64)
+    let w2 = p1.hi + c1
+    let w0 = p0.lo
+    let shift = 5165u64 - exp_sum
+    let t_m = (1u64 << 54u64) - 1u64
+    let t2w = std.u64.mul_wide(t_m, t_m)
+    let t0 = t2w.lo << shift
+    let t1 = (t2w.lo >> (64u64 - shift)) | (t2w.hi << shift)
+    let t2 = t2w.hi >> (64u64 - shift)
+    if w2 < t2 || (w2 == t2 && (w1 < t1 || (w1 == t1 && w0 < t0))) {
+        std.f64.MAX
+    } else {
+        std.f64.INFINITY
+    }
+}
+
+/// Stateless pure-Blood reference provider for `Blas` (row-major, zero FFI, zero allocation).
+pub layer Ref: Blas {
+    fn sdot(n: u64, x: [f32], incx: u64, y: [f32], incy: u64) -> f32 fails { Error } {
+        validate_binary_vec(n, incx, x.len(), incy, y.len())?
+        let acc: f32 = 0.0f32
+        for i in 0u64..n {
+            acc += x[i * incx] * y[i * incy]
+        }
+        acc
+    }
+
+    fn ddot(n: u64, x: [f64], incx: u64, y: [f64], incy: u64) -> f64 fails { Error } {
+        validate_binary_vec(n, incx, x.len(), incy, y.len())?
+        let acc: f64 = 0.0f64
+        for i in 0u64..n {
+            acc += x[i * incx] * y[i * incy]
+        }
+        acc
+    }
+
+    fn saxpy(n: u64, alpha: f32, x: [f32], incx: u64, mut y: [f32], incy: u64) fails { Error } {
+        validate_binary_vec(n, incx, x.len(), incy, y.len())?
+        if n == 0u64 || alpha == 0.0f32 { return }
+        for i in 0u64..n {
+            y[i * incy] += alpha * x[i * incx]
+        }
+    }
+
+    fn daxpy(n: u64, alpha: f64, x: [f64], incx: u64, mut y: [f64], incy: u64) fails { Error } {
+        validate_binary_vec(n, incx, x.len(), incy, y.len())?
+        if n == 0u64 || alpha == 0.0f64 { return }
+        for i in 0u64..n {
+            y[i * incy] += alpha * x[i * incx]
+        }
+    }
+
+    fn sscal(n: u64, alpha: f32, mut x: [f32], incx: u64) fails { Error } {
+        validate_unary_vec(n, incx, x.len())?
+        if n == 0u64 || alpha == 1.0f32 { return }
+        for i in 0u64..n {
+            x[i * incx] = alpha * x[i * incx]
+        }
+    }
+
+    fn dscal(n: u64, alpha: f64, mut x: [f64], incx: u64) fails { Error } {
+        validate_unary_vec(n, incx, x.len())?
+        if n == 0u64 || alpha == 1.0f64 { return }
+        for i in 0u64..n {
+            x[i * incx] = alpha * x[i * incx]
+        }
+    }
+
+    fn snrm2(n: u64, x: [f32], incx: u64) -> f32 fails { Error } {
+        validate_unary_vec(n, incx, x.len())?
+        if n == 0u64 { return 0.0f32 }
+        // Accumulate in `f64` so long vectors do not stall in `f32` `ssq` and `sqrt(ssq)`
+        // rounding does not cause spurious overflow to `+Inf` near `f32.MAX`.
+        let scale: f64 = 0.0f64
+        let ssq: f64 = 1.0f64
+        let has_inf: bool = false
+        for i in 0u64..n {
+            let v = x[i * incx]
+            if v.is_nan() { return std.f32.NAN }
+            if v.is_infinite() {
+                has_inf = true
+            } else if !has_inf {
+                let ax = v.to_f64().abs()
+                if ax != 0.0f64 {
+                    if scale < ax {
+                        let r = scale / ax
+                        ssq = 1.0f64 + ssq * r * r
+                        scale = ax
+                    } else {
+                        let r = ax / scale
+                        ssq += r * r
+                    }
+                }
+            }
+        }
+        if has_inf { std.f32.INFINITY } else { (scale * ssq.sqrt()).to_f32() }
+    }
+
+    fn dnrm2(n: u64, x: [f64], incx: u64) -> f64 fails { Error } {
+        validate_unary_vec(n, incx, x.len())?
+        if n == 0u64 { return 0.0f64 }
+        let scale: f64 = 0.0f64
+        let ssq: f64 = 1.0f64
+        let has_inf: bool = false
+        for i in 0u64..n {
+            let v = x[i * incx]
+            if v.is_nan() { return std.f64.NAN }
+            if v.is_infinite() {
+                has_inf = true
+            } else if !has_inf {
+                let ax = v.abs()
+                if ax != 0.0f64 {
+                    if scale < ax {
+                        let r = scale / ax
+                        ssq = 1.0f64 + ssq * r * r
+                        scale = ax
+                    } else {
+                        let r = ax / scale
+                        ssq += r * r
+                    }
+                }
+            }
+        }
+        if has_inf { return std.f64.INFINITY }
+        let r = ssq.sqrt()
+        let prod = scale * r
+        if prod.is_infinite() || (prod == std.f64.MAX && ssq > 1.0f64) {
+            resolve_dnrm2_overflow(scale, ssq)
+        } else {
+            prod
+        }
+    }
+
+    fn sgemv(
+        trans: Transpose,
+        m: u64,
+        n: u64,
+        alpha: f32,
+        a: [f32],
+        lda: u64,
+        x: [f32],
+        incx: u64,
+        beta: f32,
+        mut y: [f32],
+        incy: u64,
+    ) fails { Error } {
+        validate_gemv(trans, m, n, lda, a.len(), incx, x.len(), incy, y.len())?
+        let (len_x, len_y) = gemv_lens(trans, m, n)
+        if len_y == 0u64 { return }
+        scale_or_zero_vec_f32(len_y, beta, mut y, incy)?
+        if alpha == 0.0f32 || len_x == 0u64 { return }
+        let (as_i, as_j) = mat_strides(trans, lda)
+        for i in 0u64..len_y {
+            let acc: f32 = 0.0f32
+            let base = i * as_i
+            for j in 0u64..len_x {
+                acc += a[base + j * as_j] * x[j * incx]
+            }
+            y[i * incy] += alpha * acc
+        }
+    }
+
+    fn dgemv(
+        trans: Transpose,
+        m: u64,
+        n: u64,
+        alpha: f64,
+        a: [f64],
+        lda: u64,
+        x: [f64],
+        incx: u64,
+        beta: f64,
+        mut y: [f64],
+        incy: u64,
+    ) fails { Error } {
+        validate_gemv(trans, m, n, lda, a.len(), incx, x.len(), incy, y.len())?
+        let (len_x, len_y) = gemv_lens(trans, m, n)
+        if len_y == 0u64 { return }
+        scale_or_zero_vec_f64(len_y, beta, mut y, incy)?
+        if alpha == 0.0f64 || len_x == 0u64 { return }
+        let (as_i, as_j) = mat_strides(trans, lda)
+        for i in 0u64..len_y {
+            let acc: f64 = 0.0f64
+            let base = i * as_i
+            for j in 0u64..len_x {
+                acc += a[base + j * as_j] * x[j * incx]
+            }
+            y[i * incy] += alpha * acc
+        }
+    }
+
+    fn sgemm(
+        trans_a: Transpose,
+        trans_b: Transpose,
+        m: u64,
+        n: u64,
+        k: u64,
+        alpha: f32,
+        a: [f32],
+        lda: u64,
+        b: [f32],
+        ldb: u64,
+        beta: f32,
+        mut c: [f32],
+        ldc: u64,
+    ) fails { Error } {
+        validate_gemm(trans_a, trans_b, m, n, k, lda, a.len(), ldb, b.len(), ldc, c.len())?
+        if m == 0u64 || n == 0u64 { return }
+        scale_or_zero_matrix_f32(m, n, beta, mut c, ldc)?
+        if alpha == 0.0f32 || k == 0u64 { return }
+        let (as_i, as_p) = mat_strides(trans_a, lda)
+        let (bs_p, bs_j) = mat_strides(trans_b, ldb)
+        for i in 0u64..m {
+            let c_row = i * ldc
+            let a_base = i * as_i
+            for j in 0u64..n {
+                let acc: f32 = 0.0f32
+                let b_base = j * bs_j
+                for p in 0u64..k {
+                    acc += a[a_base + p * as_p] * b[b_base + p * bs_p]
+                }
+                c[c_row + j] += alpha * acc
+            }
+        }
+    }
+
+    fn dgemm(
+        trans_a: Transpose,
+        trans_b: Transpose,
+        m: u64,
+        n: u64,
+        k: u64,
+        alpha: f64,
+        a: [f64],
+        lda: u64,
+        b: [f64],
+        ldb: u64,
+        beta: f64,
+        mut c: [f64],
+        ldc: u64,
+    ) fails { Error } {
+        validate_gemm(trans_a, trans_b, m, n, k, lda, a.len(), ldb, b.len(), ldc, c.len())?
+        if m == 0u64 || n == 0u64 { return }
+        scale_or_zero_matrix_f64(m, n, beta, mut c, ldc)?
+        if alpha == 0.0f64 || k == 0u64 { return }
+        let (as_i, as_p) = mat_strides(trans_a, lda)
+        let (bs_p, bs_j) = mat_strides(trans_b, ldb)
+        for i in 0u64..m {
+            let c_row = i * ldc
+            let a_base = i * as_i
+            for j in 0u64..n {
+                let acc: f64 = 0.0f64
+                let b_base = j * bs_j
+                for p in 0u64..k {
+                    acc += a[a_base + p * as_p] * b[b_base + p * bs_p]
+                }
+                c[c_row + j] += alpha * acc
+            }
+        }
+    }
+}
+
+/// Pure-Blood `f32x8` SIMD provider (`blas.Simd`) for `blas.Blas`.
+///
+/// `sgemm` uses register tiling (`MR x NR` = `4 x 16`, two `f32x8` vectors per row) with
+/// cache-blocked `K` panels for `B` and a scalar tail for fewer than 16 remaining columns;
+/// `sgemv` vectorizes contiguous vector lanes. The remaining operations delegate to `blas.Ref` so
+/// special-value and validation behavior stays identical, and the provider uses no FFI, no
+/// `std.Unsafe`, and no heap allocation.
+namespace blas
+
+priv const MR: u64 = 4u64
+priv const NR: u64 = 16u64
+priv const KC: u64 = 64u64
+
+@inline
+priv fn pack_b_panel(
+    trans_b: Transpose,
+    b: [f32],
+    ldb: u64,
+    j0: u64,
+    kb0: u64,
+    kb_len: u64,
+    mut panel: [f32],
+) {
+    match trans_b {
+        .NoTrans => {
+            for pl in 0u64..kb_len {
+                let p = kb0 + pl
+                let b0 = std.simd.f32x8.load_slice(b, p * ldb + j0)
+                let b1 = std.simd.f32x8.load_slice(b, p * ldb + j0 + 8u64)
+                std.simd.f32x8.store_slice(b0, mut panel, pl * NR)
+                std.simd.f32x8.store_slice(b1, mut panel, pl * NR + 8u64)
+            }
+        }
+        .Trans => {
+            for pl in 0u64..kb_len {
+                let p = kb0 + pl
+                let base = pl * NR
+                for l in 0u64..NR {
+                    panel[base + l] = b[(j0 + l) * ldb + p]
+                }
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn gemm_tile_4x16(
+    a: [f32],
+    a_row0: u64,
+    a_row_stride: u64,
+    a_p_stride: u64,
+    panel: [f32],
+    kb0: u64,
+    kb_len: u64,
+    mut c: [f32],
+    c_row0: u64,
+    col0: u64,
+    ldc: u64,
+    alpha_v: simd<f32, 8>,
+) {
+    let acc0a: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    let acc0b: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    let acc1a: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    let acc1b: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    let acc2a: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    let acc2b: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    let acc3a: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    let acc3b: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+    let row1 = a_row0 + a_row_stride
+    let row2 = row1 + a_row_stride
+    let row3 = row2 + a_row_stride
+    let cr1 = c_row0 + ldc
+    let cr2 = cr1 + ldc
+    let cr3 = cr2 + ldc
+    for pl in 0u64..kb_len {
+        let base = pl * NR
+        let bv0 = std.simd.f32x8.load_slice(panel, base)
+        let bv1 = std.simd.f32x8.load_slice(panel, base + 8u64)
+        let p = kb0 + pl
+        let ap = p * a_p_stride
+        let a0 = std.simd.f32x8.splat(a[a_row0 + ap])
+        let a1 = std.simd.f32x8.splat(a[row1 + ap])
+        let a2 = std.simd.f32x8.splat(a[row2 + ap])
+        let a3 = std.simd.f32x8.splat(a[row3 + ap])
+        acc0a = std.simd.f32x8.fma(a0, bv0, acc0a)
+        acc0b = std.simd.f32x8.fma(a0, bv1, acc0b)
+        acc1a = std.simd.f32x8.fma(a1, bv0, acc1a)
+        acc1b = std.simd.f32x8.fma(a1, bv1, acc1b)
+        acc2a = std.simd.f32x8.fma(a2, bv0, acc2a)
+        acc2b = std.simd.f32x8.fma(a2, bv1, acc2b)
+        acc3a = std.simd.f32x8.fma(a3, bv0, acc3a)
+        acc3b = std.simd.f32x8.fma(a3, bv1, acc3b)
+    }
+    let c0a = std.simd.f32x8.load_slice(c, c_row0 + col0)
+    let c0b = std.simd.f32x8.load_slice(c, c_row0 + col0 + 8u64)
+    let c1a = std.simd.f32x8.load_slice(c, cr1 + col0)
+    let c1b = std.simd.f32x8.load_slice(c, cr1 + col0 + 8u64)
+    let c2a = std.simd.f32x8.load_slice(c, cr2 + col0)
+    let c2b = std.simd.f32x8.load_slice(c, cr2 + col0 + 8u64)
+    let c3a = std.simd.f32x8.load_slice(c, cr3 + col0)
+    let c3b = std.simd.f32x8.load_slice(c, cr3 + col0 + 8u64)
+    std.simd.f32x8.store_slice(std.simd.f32x8.fma(alpha_v, acc0a, c0a), mut c, c_row0 + col0)
+    std.simd.f32x8.store_slice(std.simd.f32x8.fma(alpha_v, acc0b, c0b), mut c, c_row0 + col0 + 8u64)
+    std.simd.f32x8.store_slice(std.simd.f32x8.fma(alpha_v, acc1a, c1a), mut c, cr1 + col0)
+    std.simd.f32x8.store_slice(std.simd.f32x8.fma(alpha_v, acc1b, c1b), mut c, cr1 + col0 + 8u64)
+    std.simd.f32x8.store_slice(std.simd.f32x8.fma(alpha_v, acc2a, c2a), mut c, cr2 + col0)
+    std.simd.f32x8.store_slice(std.simd.f32x8.fma(alpha_v, acc2b, c2b), mut c, cr2 + col0 + 8u64)
+    std.simd.f32x8.store_slice(std.simd.f32x8.fma(alpha_v, acc3a, c3a), mut c, cr3 + col0)
+    std.simd.f32x8.store_slice(std.simd.f32x8.fma(alpha_v, acc3b, c3b), mut c, cr3 + col0 + 8u64)
+}
+
+/// Pure-Blood SIMD provider for `Blas`: POSIX-free, FFI-free, allocation-free, and portable to
+/// WASM SIMD128 through `std.simd`.
+pub layer Simd: Blas {
+    fn sdot(n: u64, x: [f32], incx: u64, y: [f32], incy: u64) -> f32 fails { Error } {
+        provide { Ref } { Blas.sdot(n, x, incx, y, incy)? }
+    }
+
+    fn ddot(n: u64, x: [f64], incx: u64, y: [f64], incy: u64) -> f64 fails { Error } {
+        provide { Ref } { Blas.ddot(n, x, incx, y, incy)? }
+    }
+
+    fn saxpy(n: u64, alpha: f32, x: [f32], incx: u64, mut y: [f32], incy: u64) fails { Error } {
+        provide { Ref } { Blas.saxpy(n, alpha, x, incx, mut y, incy)? }
+    }
+
+    fn daxpy(n: u64, alpha: f64, x: [f64], incx: u64, mut y: [f64], incy: u64) fails { Error } {
+        provide { Ref } { Blas.daxpy(n, alpha, x, incx, mut y, incy)? }
+    }
+
+    fn sscal(n: u64, alpha: f32, mut x: [f32], incx: u64) fails { Error } {
+        provide { Ref } { Blas.sscal(n, alpha, mut x, incx)? }
+    }
+
+    fn dscal(n: u64, alpha: f64, mut x: [f64], incx: u64) fails { Error } {
+        provide { Ref } { Blas.dscal(n, alpha, mut x, incx)? }
+    }
+
+    fn snrm2(n: u64, x: [f32], incx: u64) -> f32 fails { Error } {
+        provide { Ref } { Blas.snrm2(n, x, incx)? }
+    }
+
+    fn dnrm2(n: u64, x: [f64], incx: u64) -> f64 fails { Error } {
+        provide { Ref } { Blas.dnrm2(n, x, incx)? }
+    }
+
+    fn sgemv(
+        trans: Transpose,
+        m: u64,
+        n: u64,
+        alpha: f32,
+        a: [f32],
+        lda: u64,
+        x: [f32],
+        incx: u64,
+        beta: f32,
+        mut y: [f32],
+        incy: u64,
+    ) fails { Error } {
+        validate_gemv(trans, m, n, lda, a.len(), incx, x.len(), incy, y.len())?
+        let (len_x, len_y) = gemv_lens(trans, m, n)
+        if len_y == 0u64 { return }
+        scale_or_zero_vec_f32(len_y, beta, mut y, incy)?
+        if alpha == 0.0f32 || len_x == 0u64 { return }
+        match trans {
+            .NoTrans => {
+                if incx == 1u64 && len_x >= NR {
+                    let vec_cols = len_x - (len_x % NR)
+                    for i in 0u64..len_y {
+                        let a_row = i * lda
+                        let acc: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+                        let j: u64 = 0u64
+                        while j < vec_cols {
+                            let av = std.simd.f32x8.load_slice(a, a_row + j)
+                            let xv = std.simd.f32x8.load_slice(x, j)
+                            acc = std.simd.f32x8.fma(av, xv, acc)
+                            j += NR
+                        }
+                        let sum = std.simd.f32x8.reduce_add(acc)
+                        while j < len_x {
+                            sum += a[a_row + j] * x[j]
+                            j += 1u64
+                        }
+                        y[i * incy] += alpha * sum
+                    }
+                } else {
+                    for i in 0u64..len_y {
+                        let a_row = i * lda
+                        let sum = 0.0f32
+                        for j in 0u64..len_x {
+                            sum += a[a_row + j] * x[j * incx]
+                        }
+                        y[i * incy] += alpha * sum
+                    }
+                }
+            }
+            .Trans => {
+                if incx == 1u64 && incy == 1u64 && len_y >= NR {
+                    let alpha_v = std.simd.f32x8.splat(alpha)
+                    let vec_cols = len_y - (len_y % NR)
+                    let j: u64 = 0u64
+                    while j < vec_cols {
+                        let acc: simd<f32, 8> = std.simd.f32x8.splat(0.0f32)
+                        for i in 0u64..len_x {
+                            let av = std.simd.f32x8.load_slice(a, i * lda + j)
+                            let xv = std.simd.f32x8.splat(x[i])
+                            acc = std.simd.f32x8.fma(av, xv, acc)
+                        }
+                        let yv = std.simd.f32x8.load_slice(y, j)
+                        std.simd.f32x8.store_slice(
+                            std.simd.f32x8.fma(alpha_v, acc, yv),
+                            mut y,
+                            j,
+                        )
+                        j += NR
+                    }
+                    while j < len_y {
+                        let sum = 0.0f32
+                        for i in 0u64..len_x {
+                            sum += a[i * lda + j] * x[i]
+                        }
+                        y[j] += alpha * sum
+                        j += 1u64
+                    }
+                } else {
+                    for j in 0u64..len_y {
+                        let sum = 0.0f32
+                        for i in 0u64..len_x {
+                            sum += a[i * lda + j] * x[i * incx]
+                        }
+                        y[j * incy] += alpha * sum
+                    }
+                }
+            }
+        }
+    }
+
+    fn dgemv(
+        trans: Transpose,
+        m: u64,
+        n: u64,
+        alpha: f64,
+        a: [f64],
+        lda: u64,
+        x: [f64],
+        incx: u64,
+        beta: f64,
+        mut y: [f64],
+        incy: u64,
+    ) fails { Error } {
+        provide { Ref } {
+            Blas.dgemv(trans, m, n, alpha, a, lda, x, incx, beta, mut y, incy)?
+        }
+    }
+
+    fn sgemm(
+        trans_a: Transpose,
+        trans_b: Transpose,
+        m: u64,
+        n: u64,
+        k: u64,
+        alpha: f32,
+        a: [f32],
+        lda: u64,
+        b: [f32],
+        ldb: u64,
+        beta: f32,
+        mut c: [f32],
+        ldc: u64,
+    ) fails { Error } {
+        validate_gemm(trans_a, trans_b, m, n, k, lda, a.len(), ldb, b.len(), ldc, c.len())?
+        if m == 0u64 || n == 0u64 { return }
+        scale_or_zero_matrix_f32(m, n, beta, mut c, ldc)?
+        if alpha == 0.0f32 || k == 0u64 { return }
+
+        let (a_row_stride, a_p_stride) = match trans_a {
+            .NoTrans => (lda, 1u64),
+            .Trans => (1u64, lda),
+        }
+        let alpha_v: simd<f32, 8> = std.simd.f32x8.splat(alpha)
+        let panel: [f32; 1024] = [0.0f32; 1024]
+
+        let col0: u64 = 0u64
+        while col0 + NR <= n {
+            let kb0: u64 = 0u64
+            while kb0 < k {
+                let remain_k = k - kb0
+                let kb_len = if remain_k < KC { remain_k } else { KC }
+                pack_b_panel(trans_b, b, ldb, col0, kb0, kb_len, mut panel)
+                let i0: u64 = 0u64
+                while i0 + MR <= m {
+                    gemm_tile_4x16(
+                        a,
+                        i0 * a_row_stride,
+                        a_row_stride,
+                        a_p_stride,
+                        panel,
+                        kb0,
+                        kb_len,
+                        mut c,
+                        i0 * ldc,
+                        col0,
+                        ldc,
+                        alpha_v,
+                    )
+                    i0 += MR
+                }
+                for i in i0..m {
+                    let a_row = i * a_row_stride
+                    let c_row = i * ldc
+                    for l in 0u64..NR {
+                        let sum = 0.0f32
+                        for pl in 0u64..kb_len {
+                            let p = kb0 + pl
+                            sum += a[a_row + p * a_p_stride] * panel[pl * NR + l]
+                        }
+                        c[c_row + col0 + l] += alpha * sum
+                    }
+                }
+                kb0 += kb_len
+            }
+            col0 += NR
+        }
+
+        // Scalar tail for fewer than `NR` remaining columns.
+        for i in 0u64..m {
+            let a_row = i * a_row_stride
+            let c_row = i * ldc
+            for j in col0..n {
+                let sum = 0.0f32
+                for p in 0u64..k {
+                    let av = a[a_row + p * a_p_stride]
+                    let bv = match trans_b {
+                        .NoTrans => b[p * ldb + j],
+                        .Trans => b[j * ldb + p],
+                    }
+                    sum += av * bv
+                }
+                c[c_row + j] += alpha * sum
+            }
+        }
+    }
+
+    fn dgemm(
+        trans_a: Transpose,
+        trans_b: Transpose,
+        m: u64,
+        n: u64,
+        k: u64,
+        alpha: f64,
+        a: [f64],
+        lda: u64,
+        b: [f64],
+        ldb: u64,
+        beta: f64,
+        mut c: [f64],
+        ldc: u64,
+    ) fails { Error } {
+        provide { Ref } {
+            Blas.dgemm(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, mut c, ldc)?
+        }
+    }
+}

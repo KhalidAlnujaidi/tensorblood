@@ -1,20 +1,17 @@
-/// `bench/vae`: pure-Blood VAE ports and benchmarks for Sheev13/vae and the Jackson-Kang
-/// fully connected MNIST tutorial, with MLP/CNN encoders and decoders, diagonal and full-covariance
-/// Gaussian posteriors, Gaussian (homoscedastic / imagewise / pixelwise heteroscedastic) and
-/// Bernoulli likelihoods, beta-NLL, Adam training, sampling, and traversal.
-///
-/// The default core model and ELBO are pure Blood over `f32` slices (no FFI calls). The optional
-/// `VAE_BACKEND=cblas` comparison path uses the canonical `blas` / `blas.cblas` provider; the
-/// pure path never calls it. The parity tests compare forward values, metrics, gradients, one
-/// Adam step, and CBLAS GEMM parity against the original PyTorch code.
+/// `vae` benchmark driver: thin consumer of the `tensorblood` library (and opt-in
+/// `tensorblood.accelerate` CBLAS adapter). The default `VAE_BACKEND=pure` path is zero-FFI;
+/// `VAE_BACKEND=cblas` opts into trusted native Accelerate/OpenBLAS through `allow_ffi: true`.
 Package {
     name: "vae"
     src: "."
     entry: "vae.main"
-    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    caps: [.Env, .Fs, .Scheduler, .Stdio]
     test_caps: [.Scheduler]
     deps: [
-        Dep { name: "blas" },
-        Dep { name: "blas.cblas", allow_ffi: true },
+        Dep { name: "tensorblood", caps: [.Fs, .Scheduler] },
+        Dep { name: "tensorblood.accelerate", caps: [.Fs, .Scheduler], allow_ffi: true },
+    ]
+    batches: [
+        Batch { name: "vae", include: ["bench/vae/*.blood"] }
     ]
 }

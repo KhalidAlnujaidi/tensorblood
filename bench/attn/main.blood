@@ -2,7 +2,9 @@
 /// Env: ATTN_BACKEND=pure|cblas, ATTN_MODE=train|parity,
 /// ATTN_B/H/DH/S (defaults 32/4/64/256), ATTN_CAUSAL=1, ATTN_SOFTMAX=unfused|online,
 /// ATTN_STEPS=3, ATTN_WARMUP=1, ATTN_EVAL_STEPS=2, ATTN_EVAL_WARMUP=1, ATTN_LR=0.001.
-namespace attn;
+// Blood has no import syntax: sharing `namespace tensorblood` with the dependency package
+// binds all library symbols unqualified; only the opt-in Accelerate provider is path-qualified.
+namespace tensorblood;
 
 priv fn env_str(name: str, fallback: str) -> str needs { std.sys.Env } {
     std.sys.Env.var(name) ?? fallback
@@ -43,7 +45,7 @@ priv fn dump_grads(ws: MhaWorkspace, model: MhaModel) needs { std.sys.Stdio } {
     for v in ws.dx { std.sys.Stdio.write_out("GRAD $v\n") ?? () }
 }
 
-priv fn run_parity(config: MhaConfig, backend: vae.GemmBackend) -> u8 needs { std.sys.Stdio, std.tasks.Tasks, blas.Blas } {
+priv fn run_parity(config: MhaConfig, backend: GemmBackend) -> u8 needs { std.sys.Stdio, std.tasks.Tasks, blas.Blas } {
     let pair = make_model_inputs(config)
     let model = pair.0
     let x = pair.1
@@ -58,17 +60,9 @@ priv fn run_parity(config: MhaConfig, backend: vae.GemmBackend) -> u8 needs { st
     0u8
 }
 
-pub fn main() -> u8 {
-    provide {
-        std.sys.SystemFs,
-        std.sys.SystemEnv,
-        std.sys.SystemStdio,
-        std.tasks.Tasks = std.tasks.PoolTasks,
-        blas.cblas.Sys,
-        blas.cblas.Live,
-    } {
+pub fn bench_attn_main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.tasks.Tasks, blas.Blas } {
         let backend_name = env_str("ATTN_BACKEND", "pure")
-        let backend = if backend_name == "cblas" { vae.GemmBackend.Cblas } else { vae.GemmBackend.Pure }
+        let backend = backend_from_name(backend_name)
         let batch = env_u64("ATTN_B", 32u64)
         let heads = env_u64("ATTN_H", 4u64)
         let head_dim = env_u64("ATTN_DH", 64u64)
@@ -133,5 +127,19 @@ pub fn main() -> u8 {
         std.sys.Stdio.write_out("ATTN_SUMMARY backend=$backend_name B=$batch H=$heads D=$d DH=$head_dim S=$seq causal=$causal_label softmax=$sm_label params=${model.param_count()} steps=$steps warmup=$warmup train_ms=$train_ms eval_ms=$eval_ms ms_per_step=$ms_per_step eval_ms_per_pass=$eval_ms_per_pass train_loss=$last_loss eval_loss=$eval_loss peak_rss_mib=$peak_mb workers=$workers\n") ?? ()
         std.sys.Stdio.write_out("ATTN_LOSS train=$last_loss eval=$eval_loss\n") ?? ()
         0u8
+}
+
+namespace attn;
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        tensorblood.accelerate.Sys,
+        tensorblood.accelerate.Live,
+    } {
+        tensorblood.bench_attn_main()
     }
 }

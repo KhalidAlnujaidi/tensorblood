@@ -1,8 +1,9 @@
 # `bench/attn` — CPU MHA forward/backward benchmark
 
-Standalone CPU-only Float32 Multi-Head Self-Attention benchmark using native Blood attention
-kernels and the same GEMM backend contract as `bench/vae` (`ATTN_BACKEND=pure` zero-FFI portable
-`f32x8`; opt-in `ATTN_BACKEND=cblas` through `pkg/blas/cblas` with `allow_ffi: true`).
+Standalone CPU-only Float32 Multi-Head Self-Attention benchmark using the `tensorblood` library
+attention lowering (`src/lowering/attention.blood`) and the same GEMM backend contract as `bench/vae`
+(`ATTN_BACKEND=pure` zero-FFI portable `f32x8`; opt-in `ATTN_BACKEND=cblas` through
+`backends/accelerate` (`tensorblood.accelerate`) with `allow_ffi: true`).
 See [BENCHMARK.md](BENCHMARK.md) for workload shapes, protocol, FLOPs accounting, parity data,
 raw-log locations, and results.
 

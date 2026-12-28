@@ -8,8 +8,9 @@ math / SDPA. The `bench/vae` baseline tables and parity contracts are untouched.
 
 - **Hardware:** Apple M3, 16 GiB RAM, CPU-only Float32, 4 worker threads (`BLOOD_THREADS=4`,
   `VECLIB_MAXIMUM_THREADS=4`, `TORCH_THREADS=4` / OMP/OpenBLAS/MKL 4)
-- **Blood:** 0.0.23 release build with thin LTO; reuses `bench/vae/gemm.blood` via the `vae`
-  package dependency so the GEMM dispatcher and trust boundary are identical
+- **Blood:** 0.0.23 release build with thin LTO; consumes `tensorblood` GEMM dispatch
+  (`src/backend.blood`) and MHA lowering (`src/lowering/attention.blood`) so the GEMM dispatcher and
+  trust boundary are identical
 - **PyTorch:** 2.16.0 CPU; `pytorch_eager` is explicit scaled-dot-product math with a causal
   `-inf` mask; `pytorch_sdpa` uses `F.scaled_dot_product_attention(..., is_causal=True)`.
   There is no DataLoader and no worker process in this benchmark (`NUM_WORKERS=0`; inputs/targets
@@ -33,7 +34,7 @@ math / SDPA. The `bench/vae` baseline tables and parity contracts are untouched.
   allocation, warm-up, timed steps, and eval; CPU is `/usr/bin/time -l` user+sys; peak RSS is
   `max(sampled process-tree peak, parent maxRSS)` sampled every 50 ms.
 - **Backends:** `Blood pure` = packed `f32x8` portable GEMM, zero FFI calls; `Blood + Accelerate`
-  = opt-in `blas.cblas` GEMMs (`allow_ffi: true`, trusted Accelerate/OpenBLAS, not sandboxed);
+  = opt-in `tensorblood.accelerate` GEMMs (`allow_ffi: true`, trusted Accelerate/OpenBLAS, not sandboxed);
   pure and CBLAS share all attention/softmax/mask/Adam logic.
 
 ## FLOPs accounting
@@ -159,7 +160,7 @@ the step (attention GEMM fraction rises from ~11% at S=64 to ~50% at S=512).
 ## Trust boundaries and artifacts
 
 - **Pure path:** zero FFI calls; uses `vae.gemm_*` pure packed `f32x8`. **Accelerate path:**
-  opt-in via `ATTN_BACKEND=cblas`, `pkg/blas/cblas` declares `allow_ffi: true` (trusted native
+  opt-in via `ATTN_BACKEND=cblas`, `backends/accelerate` (`tensorblood.accelerate`) declares `allow_ffi: true` (trusted native
   Accelerate/OpenBLAS, not sandboxed). Both paths share the same attention/softmax/Adam code and
   workspace; no hidden fallback.
 - **RSS accounting:** process-tree peak sampled every 50 ms plus `/usr/bin/time -l` parent max;
@@ -189,13 +190,9 @@ Verification commands (all must pass):
 ```sh
 blood check bench/attn/
 blood lint bench/attn/
-BLOOD_THREADS=1 blood test --engine native bench/attn/parity_tests.blood
-BLOOD_THREADS=4 blood test --engine native bench/attn/parity_tests.blood
+BLOOD_THREADS=1 blood test --engine native tests/attention_tests.blood
+BLOOD_THREADS=4 blood test --engine native tests/attention_tests.blood
 # Frozen bench/vae contract remains: 26/26 original + 7/7 primitive tests, 1 and 4 workers
-BLOOD_THREADS=1 blood test --engine native bench/vae/behavior_tests.blood bench/vae/layers_tests.blood \
-  bench/vae/model_tests.blood bench/vae/train_tests.blood bench/vae/fullcov_tests.blood
-BLOOD_THREADS=4 blood test --engine native bench/vae/behavior_tests.blood bench/vae/layers_tests.blood \
-  bench/vae/model_tests.blood bench/vae/train_tests.blood bench/vae/fullcov_tests.blood
-BLOOD_THREADS=1 blood test --engine native bench/vae/primitives_tests.blood
-BLOOD_THREADS=4 blood test --engine native bench/vae/primitives_tests.blood
+BLOOD_THREADS=1 blood test --engine native tests/vae_parity_tests.blood tests/primitives_tests.blood
+BLOOD_THREADS=4 blood test --engine native tests/vae_parity_tests.blood tests/primitives_tests.blood
 ```

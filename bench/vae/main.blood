@@ -5,7 +5,9 @@
 /// batches, and `EPOCHS=30`. Training uses Adam and the same ELBO semantics as the original
 /// repository; after training the program prints loss metrics, an ASCII reconstruction, and a
 /// prior-decoding sample.
-namespace vae;
+// Blood has no import syntax: sharing `namespace tensorblood` with the dependency package
+// binds all library symbols unqualified; only the opt-in Accelerate provider is path-qualified.
+namespace tensorblood;
 
 priv fn env_str(name: str, fallback: str) -> str needs { std.sys.Env } {
     std.sys.Env.var(name) ?? fallback
@@ -57,11 +59,11 @@ priv fn evaluate_cifar_file(
     rows: u64,
     batch: u64,
 ) -> f32 needs { std.sys.Fs, std.tasks.Tasks, blas.Blas } fails { std.sys.IoError } {
-    let stream = CifarStream.open(path, label_bytes)?
-    let total = CifarStream.len(stream)
+    let stream = DataStream.open(path, label_bytes)?
+    let total = DataStream.len(stream)
     let take = if rows < total { rows } else { total }
     let loss = evaluate_cifar_stream(mut m, stream, take, batch)
-    let _ = CifarStream.close(move stream) ?? ()
+    let _ = DataStream.close(move stream) ?? ()
     loss
 }
 
@@ -121,15 +123,7 @@ priv fn build_config(kind: str, likelihood: str, smoke: bool, mlp_hidden: u64) -
     }
 }
 
-pub fn main() -> u8 {
-    provide {
-        std.sys.SystemFs,
-        std.sys.SystemEnv,
-        std.sys.SystemStdio,
-        std.tasks.Tasks = std.tasks.PoolTasks,
-        blas.cblas.Sys,
-        blas.cblas.Live,
-    } {
+pub fn bench_vae_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, blas.Blas } {
         let mode = env_str("VAE_MODE", "smoke")
         let smoke = mode != "train" && mode != "startup"
         let kind = env_str("VAE_CONFIG", "mlp")
@@ -139,12 +133,8 @@ pub fn main() -> u8 {
         let steps = env_u64("STEPS", if smoke { 400u64 } else { 200u64 })
         let mlp_hidden = env_u64("MLP_H", 400u64)
         let lr = env_f32("LR", if smoke { 0.005f32 } else { 0.001f32 })
-        let gemm_backend = if env_str("VAE_BACKEND", "pure") == "cblas" {
-            GemmBackend.Cblas
-        } else {
-            GemmBackend.Pure
-        }
-        let backend_label = if gemm_backend is GemmBackend.Cblas { "cblas" } else { "pure" }
+        let gemm_backend = backend_from_name(env_str("VAE_BACKEND", "pure"))
+        let backend_label = Backend.name(gemm_backend)
         let config = build_config(kind, likelihood, smoke, mlp_hidden).with_prior_std(1.0f32).with_gemm_backend(gemm_backend)
         let deterministic = env_u64("DET", 0u64) != 0u64
         let m: Model = if deterministic { Model.new_deterministic(config, seed) } else { Model.new_random(config, seed) }
@@ -298,14 +288,14 @@ pub fn main() -> u8 {
             }
             let label_bytes: u64 = if is100 { 1u64 } else { 0u64 }
             let train_stream = try {
-                CifarStream.open("$dir/$file", label_bytes)?
+                DataStream.open("$dir/$file", label_bytes)?
             } catch {
                 std.sys.IoError { kind, .. } => {
                     std.sys.Stdio.eprintln("failed to open $label data in $dir: ${std.text.show(kind)}")
                     return 1u8
                 }
             }
-            let total_rows = CifarStream.len(train_stream)
+            let total_rows = DataStream.len(train_stream)
             let rows = if take < total_rows { take } else { total_rows }
             assert rows > 0u64
             // Eval opens its own mmap stream per evaluation and reuses one BatchRing.
@@ -327,7 +317,7 @@ pub fn main() -> u8 {
                     } catch {
                         std.sys.IoError { kind, .. } => {
                             std.sys.Stdio.eprintln("failed to read $label evaluation data in $dir: ${std.text.show(kind)}")
-                            let _ = CifarStream.close(move train_stream) ?? ()
+                            let _ = DataStream.close(move train_stream) ?? ()
                             return 1u8
                         }
                     }
@@ -342,7 +332,7 @@ pub fn main() -> u8 {
             let peak_rss_mib = (std.perf.peak_rss_bytes() ?? 0u64).to_f64() / 1_048_576.0
             std.sys.Stdio.write_out("CIFAR_SUMMARY params=${m.param_count()} rows=$rows batch=$batch epochs=$epochs steps=${m.adam_step} workers=${std.tasks.Tasks.width()} backend=$backend_label train_ms=$train_ms eval_ms=$eval_ms images_per_s=$images_per_s peak_rss_mib=$peak_rss_mib\n") ?? ()
             std.sys.Stdio.write_out("CIFAR_LOSS first=${losses[0u64]} last=${losses[losses.len() - 1u64]}\n") ?? ()
-            let _ = CifarStream.close(move train_stream) ?? ()
+            let _ = DataStream.close(move train_stream) ?? ()
             return 0u8
         }
         if kind == "res64" {
@@ -447,7 +437,6 @@ pub fn main() -> u8 {
         let gp = m.generate(z)
         std.sys.Stdio.write_out("prior sample:\n${ascii_art(gp.mean, 0u64, 0u64)}") ?? ()
         0u8
-    }
 }
 
 priv fn ascii_art_with_input(x: Tensor, b: u64, s: u64) -> str {
@@ -458,4 +447,19 @@ priv fn copy_range(t: Tensor, start: u64, count: u64) -> Vec<f32> {
     let v: Vec<f32> = Vec.with_capacity<f32>(count)
     for i in 0..count { v.push(t.data[start + i]) }
     v
+}
+
+namespace vae;
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        tensorblood.accelerate.Sys,
+        tensorblood.accelerate.Live,
+    } {
+        tensorblood.bench_vae_main()
+    }
 }

@@ -8,8 +8,8 @@ full-covariance Gaussian variational posteriors, Gaussian (homoscedastic / image
 heteroscedastic) or Bernoulli likelihoods, β-NLL, Adam training, and sampling/traversal.
 
 The core numerical path is pure Blood `f32` math with no FFI calls. For an apples-to-apples
-Apple-hardware comparison, the package also declares the canonical `blas` and `blas.cblas`
-dependencies and supports the explicit opt-in `VAE_BACKEND=cblas` path (Apple Accelerate on macOS,
+Apple-hardware comparison, the benchmark package depends on the pure `tensorblood` library and the
+opt-in `tensorblood.accelerate` sibling and supports `VAE_BACKEND=cblas` (Apple Accelerate on macOS,
 OpenBLAS on Linux). The default `VAE_BACKEND=pure` path never invokes FFI; only CBLAS mode does.
 See [BENCHMARK.md](BENCHMARK.md) for the single reference benchmark sheet (MNIST, CIFAR-10, CIFAR-100, batch/thread/multi-tenant sweeps) and reproduction commands.
 The demo uses host `Fs`/`Env`/`Stdio` and `std.tasks`; the manifest limits capabilities to those
@@ -20,15 +20,15 @@ output-tile parallelism and vectorized packing.
 
 | Original (`Sheev13/vae`) | Blood port |
 |---|---|
-| `vae.py::VAE` | `Model` in `model.blood` (`Config`, `Model.new`, `encode`, `decode`, `elbo_forward_eps`, `elbo_forward`, `elbo_backward`, `generate`) |
-| `networks.py::MLP` / `EncodingCNN` / `DecodingCNN` | Network builders in `arch.blood` + differentiable layers in `layers.blood` (`Linear`, `Conv2d`, `ConvTranspose2d`, `AdaptiveAvgPool2d(1,1)`, nearest `Upsample`, `ReLU`, `LeakyReLU`) |
-| `posteriors.py::DiagonalGaussian` | `PosteriorKind.Diagonal` in `model.blood` (var = `exp(logvar) + 1e-8`, scale = `sqrt(var)`) |
+| `vae.py::VAE` | `Model` in `src/vae.blood` (`Config`, `Model.new`, `encode`, `decode`, `elbo_forward_eps`, `elbo_forward`, `elbo_backward`, `generate`) |
+| `networks.py::MLP` / `EncodingCNN` / `DecodingCNN` | Network builders + differentiable layers in `src/nn.blood` (`Linear`, `Conv2d`, `ConvTranspose2d`, `AdaptiveAvgPool2d(1,1)`, nearest `Upsample`, `ReLU`, `LeakyReLU`) |
+| `posteriors.py::DiagonalGaussian` | `PosteriorKind.Diagonal` in `src/vae.blood` (var = `exp(logvar) + 1e-8`, scale = `sqrt(var)`) |
 | `posteriors.py::FullCovarianceGaussian` | `PosteriorKind.FullCovariance` (`L = triu(L_prime)`, cov = `L Lᵀ + 1e-8`, Cholesky sampling/ELBO with analytic VJP) |
 | `likelihoods.py::GaussianLikelihood` | `LikelihoodKind.Gaussian` with `NoiseKind.{Homoscedastic, PixelwiseHeteroscedastic, ImagewiseHeteroscedastic}` |
 | `likelihoods.py::BernoulliLikelihood` | `LikelihoodKind.Bernoulli` (logits → `x·y − softplus(y)`, probs, variance) |
-| `utils.py::train_model` | `train.blood::train_model` + `TrainConfig`/`TrainReport`, Adam step (`Model.adam_step`) |
+| `utils.py::train_model` | `src/optim.blood::train_model` + `TrainConfig`/`TrainReport`, `Optimizer`/`Adam` (`Model.adam_step`) |
 | `utils.py::image_view` | `Tensor.reshape(Shape.of4(h, w, c))` / `Shape.of5` |
-| `workspace.ipynb` MNIST setup | `Config.mnist_notebook()`, `data.blood` MNIST IDX/gzip loader, `main.blood` demo |
+| `workspace.ipynb` MNIST setup | `Config.mnist_notebook()`, `src/data.blood` MNIST IDX/gzip loader, `bench/vae/main.blood` driver |
 
 ## API sketch
 
@@ -141,7 +141,7 @@ Primary flags: 60,000 MNIST images, batch 100, 30 epochs, seed 42, four threads,
 5 epochs on 10,000 test images, summed BCE + KL, Adam `1e-3`. Effective GEMM throughput is
 649.6 MFLOPs per 100-image step (FMA=2, first encoder dX skipped, eval excluded); see
 BENCHMARK.md for the complete formula and caveats. Blood+CBLAS uses the opt-in canonical
-`pkg/blas/cblas` provider (Apple Accelerate on macOS, OpenBLAS on Linux; trusted native FFI,
+`backends/accelerate` (`tensorblood.accelerate`) provider (Apple Accelerate on macOS, OpenBLAS on Linux; trusted native FFI,
 not sandboxed); the pure path makes no FFI calls. The earlier historical notes below are
 directional development logs, not benchmark claims.
 
@@ -149,7 +149,7 @@ directional development logs, not benchmark claims.
 
 ### Packed GEMM and thread-scaling experiment
 
-`gemm.blood` packs A and B once per Linear call into K-major panels and computes an 8×8 register
+`src/backend.blood` packs A and B once per Linear call into K-major panels and computes an 8×8 register
 tile. Forward uses `X @ Wᵀ`, input backpropagation uses `dY @ W`, and weight backpropagation uses
 `dYᵀ @ X`. The first encoder layer skips its unused input-gradient GEMM. `std.tasks` distributes
 independent eight-row output tiles without changing per-output K-order accumulation.
@@ -195,8 +195,8 @@ at 156.81 MiB.
 ### Accelerate/CBLAS comparison backend
 
 `VAE_BACKEND=cblas` routes all three GEMM forms through the canonical `blas.Blas` service and
-`blas.cblas.Live` (Apple Accelerate on macOS). The package explicitly opts into trusted native
-FFI with `Dep { name: "blas.cblas", allow_ffi: true }`; this links trusted native code with host
+`tensorblood.accelerate.Live` (Apple Accelerate on macOS). The benchmark package explicitly opts into
+trusted native FFI with `Dep { name: "tensorblood.accelerate", allow_ffi: true }`; this links trusted native code with host
 process privileges, is not sandboxed, and is never used by the default `VAE_BACKEND=pure` path.
 The pure path remains the portable implementation; the Accelerate result is an Apple-hardware
 comparison, not a portable performance claim.
@@ -284,33 +284,32 @@ specialization rather than Adam cache locality.
 
 Golden values were generated with the original PyTorch code (`torch 2.8.0`, CPU) under `/tmp` and
 embedded as Blood constants; no Python or other non-Blood file is added to the repository.
-`blood test bench/vae/behavior_tests.blood bench/vae/layers_tests.blood bench/vae/model_tests.blood
-bench/vae/train_tests.blood bench/vae/fullcov_tests.blood` runs the original 26 tests;
-`primitives_tests.blood` adds 7 tests for strided views, mmap streaming slices, im2col/col2im,
+`blood test tests/vae_parity_tests.blood` runs the original 26 consolidated VAE parity tests;
+`tests/primitives_tests.blood` adds 7 primitive tests for strided views, mmap streaming slices, im2col/col2im,
 lowered pure/CBLAS conv parity, no_grad, fused helpers, and per-stream RNG. Original tests:
 
-- **`layers_tests.blood` (9):** `Linear`, `Conv2d`, `ConvTranspose2d`, `AdaptiveAvgPool2d`,
+- **Layer parity slice in `tests/vae_parity_tests.blood` (9):** `Linear`, `Conv2d`, `ConvTranspose2d`, `AdaptiveAvgPool2d`,
   nearest `Upsample`, `ReLU`, `LeakyReLU`, SIMD-with-tail versus scalar Linear, and the CBLAS
   backend versus pure across forward, input/weight gradients, overwrite, and accumulation — forward
   output, input gradient, weight gradient, and bias gradient against `torch.nn` or the scalar
   reference.
-- **`model_tests.blood` (7):** full forward ELBO metrics (`elbo`, `ll`, `kl`, `rmse`, `noise`),
+- **Model parity slice in `tests/vae_parity_tests.blood` (7):** full forward ELBO metrics (`elbo`, `ll`, `kl`, `rmse`, `noise`),
   per-sample ELBO, deterministic latent sample `z`, parameter gradient sums/first elements, noise
   gradient, generated `mean`/`scale`, and the Jackson-Kang summed-loss/gradient fixture for:
   MLP diagonal Gaussian pixelwise; MLP diagonal homoscedastic Gaussian with β-NLL + trained noise +
   non-unit prior + identity activation; MLP diagonal Bernoulli β-NLL; CNN diagonal imagewise
   Gaussian; CNN diagonal Bernoulli; CNN full-covariance imagewise Gaussian.
-- **`fullcov_tests.blood` (1):** elementwise parity of all 195 full-covariance parameter gradients
+- **Full-covariance parity slice in `tests/vae_parity_tests.blood` (1):** elementwise parity of all 195 full-covariance parameter gradients
   and all weights after one Adam step (MLP full-covariance posterior with deterministic weights,
   input, and eps).
-- **`train_tests.blood` (3):** two Adam steps on homoscedastic Gaussian (including trained noise),
+- **Train/Adam parity slice in `tests/vae_parity_tests.blood` (3):** two Adam steps on homoscedastic Gaussian (including trained noise),
   two Adam steps on CNN imagewise Gaussian, and one Adam step on Bernoulli, comparing every
   parameter summary against `torch.optim.Adam`.
-- **`behavior_tests.blood` (6):** upstream layer layout/parameter counts (default 61,571 and
+- **Behavior parity slice in `tests/vae_parity_tests.blood` (6):** upstream layer layout/parameter counts (default 61,571 and
   notebook 925,187), default CNN forward/backward smoke, IDX parser headers/normalization/take
   limit, deterministic synthetic images, training-loop convergence, early stopping, and
   generation/latent interpolation including rank-1/rank-2 latents.
-- **`primitives_tests.blood` (7):** strided views and contiguity, im2col/col2im scalar-reference
+- **`tests/primitives_tests.blood` (7):** strided views and contiguity, im2col/col2im scalar-reference
   parity, lowered Conv2d/ConvTranspose2d pure vs CBLAS parity, explicit no_grad tape/cache
   suppression and eval equivalence, fused bias/activation/reduction helpers, mmap streaming
   loader slices with reusable BatchRing, and deterministic per-stream RNGs.
@@ -354,11 +353,7 @@ defaults/results and tutorial respectively);
 ```sh
 blood check bench/vae/
 blood lint bench/vae/                           # 0 findings
-BLOOD_THREADS=1 blood test --engine native \
-  bench/vae/behavior_tests.blood bench/vae/layers_tests.blood \
-  bench/vae/model_tests.blood bench/vae/train_tests.blood bench/vae/fullcov_tests.blood
-BLOOD_THREADS=4 blood test --engine native \
-  bench/vae/behavior_tests.blood bench/vae/layers_tests.blood \
-  bench/vae/model_tests.blood bench/vae/train_tests.blood bench/vae/fullcov_tests.blood
+BLOOD_THREADS=1 blood test --engine native tests/vae_parity_tests.blood tests/primitives_tests.blood
+BLOOD_THREADS=4 blood test --engine native tests/vae_parity_tests.blood tests/primitives_tests.blood
 blood build --release --lto thin vae.main -o /tmp/vae-demo
 ```

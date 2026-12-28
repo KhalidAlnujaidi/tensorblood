@@ -1,0 +1,10 @@
+/// `tensorblood.examples`: clean runnable examples separated from benchmark harnesses.
+Package {
+    name: "tensorblood.examples"
+    src: "."
+    caps: [.Env, .Fs, .Scheduler, .Stdio]
+    deps: [Dep { name: "tensorblood", caps: [.Fs, .Scheduler] }]
+    batches: [
+        Batch { name: "tensorblood.examples", include: ["examples/*.blood"] }
+    ]
+}
